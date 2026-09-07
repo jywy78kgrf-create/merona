@@ -34,6 +34,7 @@ import os
 import socket
 import ssl
 import sys
+import calendar
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -151,6 +152,19 @@ def fetch_bazaar_resources(max_pages: int = BAZAAR_MAX_PAGES) -> tuple[list, int
                         amount_usd = int(amount_raw) / 1e6
                 except Exception:
                     pass
+                # DECLARED payment-flow fields. The spec (§6.1) reserves these
+                # inside the accepts leg's `extra` object; some early listings
+                # put them at the leg's top level instead, so fall back there.
+                # We record the seller's CLAIM verbatim (stringified) — no
+                # normalization, no interpretation. Usually NULL today.
+                extra = acc.get("extra") if isinstance(acc.get("extra"), dict) else {}
+
+                def _flow(key):
+                    v = extra.get(key)
+                    if v is None:
+                        v = acc.get(key)
+                    return None if v is None else str(v)
+
                 out.append({"resource": url,
                             "accept_index": idx,
                             "origin": f"{p.scheme}://{p.netloc}",
@@ -161,7 +175,12 @@ def fetch_bazaar_resources(max_pages: int = BAZAAR_MAX_PAGES) -> tuple[list, int
                             "asset": asset or None,
                             "amount_raw": str(amount_raw) if amount_raw is not None else None,
                             "amount_usd": amount_usd,
-                            "service": it.get("serviceName")})
+                            "service": it.get("serviceName"),
+                            "scheme": (acc.get("scheme") or None),
+                            "payment_flow": _flow("paymentFlow"),
+                            "capture_mode": _flow("captureMode"),
+                            "auto_capture": _flow("autoCapture"),
+                            "asset_transfer_method": _flow("assetTransferMethod")})
         offset += 100
         if not items or (total is not None and offset >= total):
             break
@@ -588,7 +607,7 @@ def compute_facilitator_health(store, date: str, chains: list) -> int:
     """Per-facilitator (Solana) / per-chain (EVM superset, unattributed) counts +
     volume share over the last 2 UTC days, from indexed settlements. Portable:
     aggregates in Python (no backend-specific date SQL)."""
-    since = int(time.mktime(time.gmtime())) - 2 * 86400
+    since = int(time.time()) - 2 * 86400     # epoch is already UTC (L11)
     agg: dict = {}          # (day, chain, facilitator) -> [count, volume]
     chain_day_vol: dict = {}  # (day, chain) -> volume
     # NB: exclude Permit2 (<chain>_permit2) in Python, not via a LIKE '%...' —
@@ -621,7 +640,7 @@ def compute_facilitator_health(store, date: str, chains: list) -> int:
 # --- 3. hourly settlements --------------------------------------------------
 def aggregate_hourly(store, date: str) -> int:
     """Group the last 2 UTC days of settlements by (date, hour, chain)."""
-    since = int(time.mktime(time.gmtime())) - 2 * 86400
+    since = int(time.time()) - 2 * 86400     # epoch is already UTC (L11)
     agg: dict = {}
     rows = store.db.execute(
         store.q("SELECT chain, amount, block_timestamp FROM settlements "
@@ -675,8 +694,8 @@ def _tls_cert(domain: str):
     nb = cert.get("notBefore")
     age = None
     if nb:
-        t = time.strptime(nb, "%b %d %H:%M:%S %Y %Z")
-        age = int((time.time() - time.mktime(t)) / 86400)
+        t = time.strptime(nb, "%b %d %H:%M:%S %Y %Z")   # notBefore is GMT
+        age = int((time.time() - calendar.timegm(t)) / 86400)
     return issuer, age
 
 
@@ -748,11 +767,49 @@ def record_bazaar_census(store, date: str, resources: list) -> int:
              "domain": r.get("domain"),
              "network": r.get("network"), "asset": r.get("asset"),
              "amount_raw": r.get("amount_raw"), "amount_usd": r.get("amount_usd"),
-             "seller_wallet": r.get("seller_wallet"), "service": r.get("service")}
+             "seller_wallet": r.get("seller_wallet"), "service": r.get("service"),
+             "scheme": r.get("scheme"), "payment_flow": r.get("payment_flow"),
+             "capture_mode": r.get("capture_mode"),
+             "auto_capture": r.get("auto_capture"),
+             "asset_transfer_method": r.get("asset_transfer_method")}
             for r in resources]
     n = store.record_bazaar_census_rows(date, rows)
     priced = sum(1 for r in rows if r["amount_usd"] is not None)
-    print(f"[instr] bazaar_census: {n} listings recorded ({priced} with USD ask)")
+    # DECLARED payment-flow adoption watch (2026-08-27). A derived, fully
+    # recomputable-from-bazaar_census count — logged, NOT stored (storing it
+    # would duplicate what the rows already answer and could drift). `scheme`
+    # is a near-universal top-level field; the `extra` flow keys are the newer
+    # signal we expect at ~0 today, so they're counted separately — the day
+    # `flow` moves off zero is the day the ecosystem starts declaring settle-
+    # ment flow, and this line is where you'll first see it.
+    with_scheme = sum(1 for r in rows if r["scheme"])
+    with_flow = sum(1 for r in rows if r["payment_flow"] or r["capture_mode"]
+                    or r["auto_capture"] or r["asset_transfer_method"])
+    print(f"[instr] bazaar_census: {n} listings recorded ({priced} with USD "
+          f"ask; {with_scheme} declare a scheme, {with_flow} declare a "
+          f"payment-flow field)")
+    # Self-notify the org the night declared flow becomes real. Today with_flow
+    # sits at 0; the first crossing is the signal CEO/AUDITOR are watching for
+    # (state.md "DECLARED-FLOW ADOPTION" watch). Stamp the first-seen date ONCE
+    # (idempotent — the date is the one genuinely non-recomputable fact if we
+    # don't record it) and print a loud, greppable banner so IT's morning sweep
+    # and the CEO EOD run catch it without a human eyeballing a count.
+    if with_flow > 0:
+        first_seen = store.get_meta("declared_flow_first_seen")
+        if not first_seen:
+            store.set_meta("declared_flow_first_seen", date)
+            bar = "=" * 70
+            print(f"[instr] {bar}")
+            print(f"[instr] DECLARED-FLOW SIGNAL — first observed {date}: "
+                  f"{with_flow} Bazaar legs now declare a payment-flow field "
+                  f"(paymentFlow/captureMode/assetTransferMethod/autoCapture).")
+            print(f"[instr] The claim side of the claim-vs-settled cross-check "
+                  f"has inputs for the first time. Flag for CEO + AUDITOR "
+                  f"(see ops/state.md 'DECLARED-FLOW ADOPTION' watch).")
+            print(f"[instr] {bar}")
+        else:
+            print(f"[instr] DECLARED-FLOW SIGNAL standing: {with_flow} legs "
+                  f"declare a payment-flow field (first seen {first_seen}).")
     return n
 
 
@@ -845,7 +902,7 @@ def unit_economics(store, date: str, chains: list) -> int:
                         rr = s.post(rpc, json={
                             "jsonrpc": "2.0", "id": 1, "method": "getTransaction",
                             "params": [sig, {"encoding": "json",
-                                             "maxSupportedTransactionVersion": 0}]},
+                                             "maxSupportedTransactionVersion": 1}]},
                             timeout=PROBE_TIMEOUT_S).json()
                         fee = ((rr.get("result") or {}).get("meta") or {}).get("fee")
                         if fee is not None:

@@ -11,7 +11,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from decode_solana import USDC_SOLANA, decode_solana_settlements  # noqa: E402
+from decode_solana import (USDC_SOLANA, STABLECOINS,  # noqa: E402
+                           decode_solana_settlements)
+
+USDT_SOLANA = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"
 
 # accountKeys indices: 0=relayer(feepayer), 1=src token acct, 2=dst token acct
 FIXTURE = {
@@ -90,6 +93,71 @@ def test_skips_non_usdc():
             "postTokenBalances": []},
     }
     assert decode_solana_settlements(other, "SIG") == []
+
+
+def _tx(program, ttype, mint, amount="1000"):
+    """One-transfer tx with a chosen SPL program, instruction type, and mint."""
+    return {
+        "slot": 5, "blockTime": 9,
+        "transaction": {"message": {
+            "accountKeys": [{"pubkey": "RELAYER"}, {"pubkey": "SRC"}, {"pubkey": "DST"}],
+            "instructions": [{"program": program, "parsed": {
+                "type": ttype,
+                "info": {"source": "SRC", "destination": "DST", "mint": mint,
+                         "tokenAmount": {"amount": amount, "decimals": 6}}}}]}},
+        "meta": {"err": None, "innerInstructions": [],
+                 "preTokenBalances": [
+                     {"accountIndex": 1, "owner": "PW", "mint": mint,
+                      "uiTokenAmount": {"amount": "5000"}},
+                     {"accountIndex": 2, "owner": "SW", "mint": mint,
+                      "uiTokenAmount": {"amount": "0"}}],
+                 "postTokenBalances": []},
+    }
+
+
+def test_token_2022_program_decoded(monkeypatch):
+    """Token-2022 (Token Extensions) transfers were previously invisible."""
+    monkeypatch.setenv("X402_SOLANA_MINTS", "USDC,USDT")
+    rows = decode_solana_settlements(
+        _tx("spl-token-2022", "transferChecked", USDT_SOLANA), "SIG")
+    assert len(rows) == 1 and rows[0]["token"] == USDT_SOLANA
+    assert rows[0]["payer"] == "PW" and rows[0]["seller"] == "SW"
+
+
+def test_transfer_checked_with_fee_decoded(monkeypatch):
+    monkeypatch.setenv("X402_SOLANA_MINTS", "USDC,USDT")
+    rows = decode_solana_settlements(
+        _tx("spl-token-2022", "transferCheckedWithFee", USDT_SOLANA), "SIG")
+    assert len(rows) == 1 and rows[0]["token"] == USDT_SOLANA
+
+
+def test_default_is_usdc_only(monkeypatch):
+    """Without the env switch, non-USDC stablecoins are NOT captured — so the
+    published 'USDC' figures keep meaning exactly USDC."""
+    monkeypatch.delenv("X402_SOLANA_MINTS", raising=False)
+    assert decode_solana_settlements(
+        _tx("spl-token", "transfer", USDT_SOLANA), "SIG") == []
+    # USDC still decodes by default
+    assert len(decode_solana_settlements(
+        _tx("spl-token", "transfer", USDC_SOLANA), "SIG")) == 1
+
+
+def test_env_can_add_usdt(monkeypatch):
+    monkeypatch.setenv("X402_SOLANA_MINTS", "USDC,USDT")
+    assert len(decode_solana_settlements(
+        _tx("spl-token", "transfer", USDT_SOLANA), "SIG")) == 1
+
+
+def test_unknown_mint_never_captured(monkeypatch):
+    monkeypatch.setenv("X402_SOLANA_MINTS", "USDC,USDT")
+    assert decode_solana_settlements(
+        _tx("spl-token", "transfer", "SOMERANDOMMINT111111111111111111111111"),
+        "SIG") == []
+
+
+def test_registered_stablecoins_are_six_decimal():
+    # the USD volume path assumes 6 decimals; guard against a bad addition
+    assert all(v["decimals"] == 6 for v in STABLECOINS.values())
 
 
 if __name__ == "__main__":

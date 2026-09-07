@@ -104,7 +104,9 @@ def test_feed_flags_mismatch_and_rotation_only(tmp_path):
     on_disk = json.loads((tmp_path / "feed.json").read_text())
     assert "not accusations" in on_disk["meta"]["disclaimer"]
     assert on_disk["meta"]["counts"] == {"catalog_vs_live": 1,
-                                         "payto_rotation": 1}
+                                         "payto_rotation": 1,
+                                         "mcp_x402": 0,
+                                         "mcp_x402_mismatch": 0}
     s.close()
 
 

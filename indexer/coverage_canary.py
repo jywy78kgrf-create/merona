@@ -21,6 +21,9 @@ from decode import (AUTHORIZATION_USED_TOPIC, TRANSFER_TOPIC, decode_transfer,
 from index_permit2 import (PERMIT2_PROXY, SETTLED_TOPIC,
                            SETTLED_WITH_PERMIT_TOPIC)
 
+# H6: null receipts are COUNTED, never silently dropped (see indexer/poison.py)
+_STATS = {"missing_receipts": 0}
+
 # Alert when attribution drops below this fraction of total signal. ~1.0 is the
 # observed baseline for EIP-3009 on every chain; a real regime change shows here.
 RATIO_ALERT_BELOW = 0.98
@@ -45,8 +48,18 @@ def measure_eip3009(client, chain, lo: int, hi: int) -> dict:
         # high-volume chains (Arbitrum): fetch only the auth txs' receipts, don't
         # scan every USDC Transfer in the window (mirrors the indexer's strategy).
         for tx, au in auth_by_tx.items():
-            rcpt = client.get_transaction_receipt(tx)
+            # H6: the canary shares the indexer's receipt path, so a null
+            # receipt used to vanish here too and the ratio stayed ~1.0.
+            # Retry; if still null, COUNT it as unreadable rather than drop it.
+            rcpt = None
+            for _try in range(3):
+                rcpt = client.get_transaction_receipt(tx)
+                if rcpt:
+                    break
             if not rcpt:
+                _STATS["missing_receipts"] += 1
+                print(f"[canary] null receipt for known tx {tx} — counted as unreadable",
+                      flush=True)
                 continue
             for lg in rcpt.get("logs", []):
                 topics = lg.get("topics") or []

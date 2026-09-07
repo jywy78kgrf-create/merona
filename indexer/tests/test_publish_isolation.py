@@ -382,6 +382,69 @@ def test_build_dashboard_metrics_publishes_even_with_no_prior_and_chain_failure(
     s.close()
 
 
+def test_clean_volume_survives_one_chain_lagging_a_night(tmp_path, monkeypatch):
+    """2026-08-15 live: polygon's wash pass failed a night while base's
+    succeeded; the old global-MAX(measured_date) read then found no polygon
+    row at the new max date, dropped polygon's clean figure from the
+    published blob, and its card silently fell back to the raw x402-volume
+    label. Each chain must publish its OWN latest clean row (clean is
+    cumulative-as-of-that-night, so a one-night-old row understates, never
+    overstates) — bounded by the 8-day staleness floor checked below."""
+    from datetime import datetime, timedelta, timezone
+    today = datetime.now(timezone.utc).date()
+    d = lambda n: (today - timedelta(days=n)).isoformat()  # noqa: E731
+    row = lambda v: {  # noqa: E731
+        "scoped_settlements": 10, "scoped_volume_usd": v + 1,
+        "flagged_sellers": 0, "excluded_settlements": 0,
+        "clean_settlements": 10, "clean_volume_usd": v,
+        "coverage_note": "t"}
+
+    s = Store(tmp_path / "t.sqlite")
+    _registry(tmp_path, monkeypatch, chains=("base", "polygon"))
+    _seed_chain(s, "base", n_sellers=2, payers_each=3, blk_base=1000)
+    _seed_chain(s, "polygon", n_sellers=1, payers_each=2, blk_base=5000)
+    s.record_clean_metrics(d(0), "base", row(100.0), "t")
+    s.record_clean_metrics(d(1), "polygon", row(55.0), "t")  # lagged a night
+    s.db.commit()
+    m = daily_snapshot.build_dashboard_metrics(s)
+    assert m["chains"]["base"]["clean_volume_usd"] == 100.0
+    assert m["chains"]["base"]["clean_asof"] == d(0)
+    assert m["chains"]["polygon"]["clean_volume_usd"] == 55.0   # its own row
+    assert m["chains"]["polygon"]["clean_asof"] == d(1)
+    s.close()
+
+
+def test_clean_volume_older_than_staleness_floor_is_dropped(tmp_path,
+                                                            monkeypatch):
+    """The bound on the carry: a chain whose newest clean row is older than
+    8 days must publish NO clean figure (raw-volume fallback is honest
+    there) rather than presenting a long-dead cumulative as current."""
+    from datetime import datetime, timedelta, timezone
+    today = datetime.now(timezone.utc).date()
+    d = lambda n: (today - timedelta(days=n)).isoformat()  # noqa: E731
+
+    s = Store(tmp_path / "t.sqlite")
+    _registry(tmp_path, monkeypatch, chains=("base", "polygon"))
+    _seed_chain(s, "base", n_sellers=2, payers_each=3, blk_base=1000)
+    _seed_chain(s, "polygon", n_sellers=1, payers_each=2, blk_base=5000)
+    s.record_clean_metrics(d(0), "base", {
+        "scoped_settlements": 10, "scoped_volume_usd": 101.0,
+        "flagged_sellers": 0, "excluded_settlements": 0,
+        "clean_settlements": 10, "clean_volume_usd": 100.0,
+        "coverage_note": "t"}, "t")
+    s.record_clean_metrics(d(9), "polygon", {
+        "scoped_settlements": 10, "scoped_volume_usd": 8.0,
+        "flagged_sellers": 0, "excluded_settlements": 0,
+        "clean_settlements": 10, "clean_volume_usd": 7.0,
+        "coverage_note": "t"}, "t")
+    s.db.commit()
+    m = daily_snapshot.build_dashboard_metrics(s)
+    assert m["chains"]["base"]["clean_volume_usd"] == 100.0
+    assert "clean_volume_usd" not in m["chains"]["polygon"]
+    assert "clean_asof" not in m["chains"]["polygon"]
+    s.close()
+
+
 if __name__ == "__main__":
     import pytest
     sys.exit(pytest.main([__file__, "-q"]))

@@ -78,6 +78,30 @@ SCORE_VERSION history:
           requires score ≥ 55 AND census T2+ evidence — rare but now
           actually reachable, where v3's A required a score the rubric
           cannot produce. The ≥90 T2 cap from v3 is retained unchanged.
+  5 — the one-universe version (2026-09-02, after the red-team review):
+      (a) SCOPED INPUT (H5) — seller/payer aggregates are now written from
+          registry-facilitator settlements only, the same set every wash
+          detector screens. Self-submitted EIP-3009 transfers no longer
+          earn breadth/loyalty/scale on rows nothing ever examined.
+      (b) CONCENTRATION IS A CAP, NOT CONDUCT (M7) — the single-payer scan
+          persists top_payer_vol_share and no longer sets `flagged`, so a
+          concentrated seller (which anyone can MAKE a small seller into by
+          pushing volume at it) caps at B with the share recorded, instead
+          of publishing F / DECLINE.
+      (c) PLATFORM HOSTS EARN NO DOMAIN AGE (M8) — attacker.vercel.app
+          inherited vercel.app's 2019 registration for 20 points; listings
+          whose only domains sit on a shared-hosting apex score 0 there,
+          recorded as domain_note. And a B that exists only because of
+          self-served listing metadata (endpoint health + domain age, both
+          the seller's own server talking) is capped at C unless merona's
+          own census evidence (T2+) backs it: note self_served_capped.
+      (d) ON-CYCLE WARN (H7) — wallets inside a non-trivial SCC that are
+          NOT balance-flagged are surfaced as a warn (components.warn), no
+          penalty: two real merchants can sit on a cycle, but a reader
+          deserves to see it. The funded-payer lookback now walks TWO hops
+          of USDC transfers (seller → X → payer) under a time budget, and
+          records the hops it actually achieved (funding_hops).
+      The numeric rubric is unchanged; scores remain comparable.
 """
 from __future__ import annotations
 
@@ -92,7 +116,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-SCORE_VERSION = 4
+SCORE_VERSION = 5
 ROOT = Path(__file__).resolve().parent.parent
 SNAP_DIR = ROOT / "data" / "indexer" / "snapshots"
 REGISTRY = ROOT / "data" / "indexer" / "relayer_registry.json"
@@ -103,6 +127,33 @@ CENSUS_DIRECTORY = Path(os.environ.get(
     "CENSUS_DIRECTORY",
     str(ROOT / "data" / "processed" / "service_directory_v0.json")))
 A_GATE_TIERS = {"T2", "T3"}   # settled / delivery-verified
+# Shared-hosting / PaaS apexes (scores v5, M8): a sub-domain here is minted
+# in seconds and inherits nothing about the seller. RDAP walks up to the
+# registrable apex, which for these is the PLATFORM's registration date —
+# so they earn no domain-age credit. Suffix-matched; extend as found.
+PLATFORM_APEXES = frozenset({
+    "vercel.app", "netlify.app", "herokuapp.com", "railway.app", "fly.dev",
+    "onrender.com", "render.com", "github.io", "gitlab.io", "pages.dev",
+    "workers.dev", "ngrok.io", "ngrok.app", "ngrok-free.app", "replit.app",
+    "replit.dev", "repl.co", "glitch.me", "azurewebsites.net",
+    "cloudfront.net", "amazonaws.com", "appspot.com", "run.app", "web.app",
+    "firebaseapp.com", "koyeb.app", "deno.dev", "val.run", "hf.space",
+    "supabase.co", "modal.run", "cyclic.app", "zeabur.app", "vercel.sh",
+    "surge.sh", "now.sh", "cloudflare.net", "trycloudflare.com",
+    "loca.lt", "serveo.net", "localhost.run", "webflow.io", "wixsite.com",
+    "carrd.co", "notion.site", "github.dev", "codesandbox.io", "stackblitz.io",
+    "railway.internal", "up.railway.app", "a.run.app", "elasticbeanstalk.com",
+    "digitaloceanspaces.com", "ondigitalocean.app", "linodeusercontent.com",
+    "lambda-url.us-east-1.on.aws", "on.aws", "azurestaticapps.net",
+    "azurefd.net", "cloudapp.azure.com", "oraclecloudapps.com",
+    "netlify.com", "hostinger.site", "000webhostapp.com", "x10.mx",
+    "duckdns.org", "no-ip.org", "ddns.net", "dynu.net", "hopto.org",
+})
+
+
+def _is_platform_hosted(domain: str) -> bool:
+    d = (domain or "").lower().strip(".")
+    return any(d == a or d.endswith("." + a) for a in PLATFORM_APEXES)
 
 
 def _relayer_addresses() -> dict:
@@ -164,7 +215,8 @@ def _grade(score: float) -> str:
 
 def _seller_letter(score: float, tx: int, payers: int, self_ratio: float,
                    nflag: bool, recip: bool, hflag: bool, cflag: bool,
-                   t2_ok: bool, top_share: float = 0.0
+                   t2_ok: bool, top_share: float = 0.0,
+                   self_served_lift: bool = False,
                    ) -> tuple[str | None, str | None]:
     """(letter | None, note). The v4 seller letter: conduct sinks, absence
     caps, only conduct earns an F.
@@ -191,6 +243,12 @@ def _seller_letter(score: float, tx: int, payers: int, self_ratio: float,
             return "B", "concentration_capped"
         return "A", None
     if score >= SELLER_B_MIN:
+        if self_served_lift and not t2_ok:
+            # v5 (M8): the B exists only because of the seller's own listing
+            # metadata (endpoint health + domain age = the seller's server
+            # describing itself). Without merona-measured T2+ evidence that
+            # is a claim, not a finding — C, reason recorded.
+            return "C", "self_served_capped"
         return "B", None
     if score >= SELLER_C_MIN:
         return "C", None
@@ -282,7 +340,7 @@ def _latest_snapshot_csv():
 
 def _load_wash_signals(store):
     """Latest nightly wash signals: {(chain, seller): (funded_ratio,
-    reciprocal, flagged)}, plus PER-CHAIN wash_signals date and
+    reciprocal, flagged, top_payer_vol_share|None)}, plus PER-CHAIN wash_signals date and
     recip_scan_ok — {chain: latest measured_date or None},
     {chain: recip_scan_ok or None}. Latest-available PER CHAIN (not
     strictly today's) so a failed wash night on one chain degrades
@@ -321,12 +379,21 @@ def _load_wash_signals(store):
                     "SELECT seller, funded_payer_ratio, reciprocal, "
                     "flagged, thresholds FROM wash_signals "
                     "WHERE chain=? AND measured_date=?"), (ch, d)):
-                sig[(ch, s)] = (fr, bool(rec), bool(flg))
-                if recip_ok[ch] is None and thr:
+                conc_share = None
+                thr_d = {}
+                if thr:
                     try:
-                        recip_ok[ch] = json.loads(thr).get("recip_scan_ok")
+                        thr_d = json.loads(thr) or {}
                     except Exception:
-                        pass
+                        thr_d = {}
+                if thr_d.get("concentration"):
+                    try:
+                        conc_share = float(thr_d.get("top_payer_vol_share"))
+                    except (TypeError, ValueError):
+                        conc_share = None
+                sig[(ch, s)] = (fr, bool(rec), bool(flg), conc_share)
+                if recip_ok[ch] is None and thr_d:
+                    recip_ok[ch] = thr_d.get("recip_scan_ok")
     except Exception:
         pass
     return sig, wash_dates, recip_ok
@@ -408,6 +475,7 @@ def compute_seller_scores(store, date: str) -> int:
     import wash
     import wash_cycles
     cycle_flags, cycle_date, cycle_params = wash_cycles.load_flagged(store)
+    on_cycle = wash_cycles.load_on_cycle(store)      # v5 (H7): warn-only set
     census_tiers = _load_census_tiers()
     if wash_sig or hist_flags or cycle_flags:
         print(f"[scores] wash join: {len(wash_sig)} nightly signals "
@@ -538,10 +606,16 @@ def compute_seller_scores(store, date: str) -> int:
             # domain age (0-20)
             doms = (wallet_domains.get((chain, w))
                     or wallet_domains.get((None, w)) or set())
-            ages = [domain_age[d] for d in doms if d in domain_age]
+            own_doms = [d for d in doms if not _is_platform_hosted(d)]
+            ages = [domain_age[d] for d in own_doms if d in domain_age]
+            domain_note = None
             if ages:
                 a = max(ages)
                 dom_pts = 20.0 if a >= 365 else 14.0 if a >= 90 else 6.0 if a >= 30 else 0.0
+            elif doms and not own_doms:
+                # v5 (M8): every listed domain sits on a shared-hosting apex —
+                # the registration date is the platform's, not the seller's
+                dom_pts, domain_note = 0.0, "platform_hosted_no_age_credit"
             else:
                 dom_pts = 8.0 if not listed else 4.0
             # self-pay penalty (0 to -40)
@@ -549,7 +623,8 @@ def compute_seller_scores(store, date: str) -> int:
             penalty = min(40.0, 40 * self_ratio * 2)                 # 50% self-pay -> max
             # wash penalties (v3): live signals dominate; the history flag
             # only adds weight when no live signal already covers the seller.
-            fr, recip, nflag = wash_sig.get((chain, seller), (None, False, False))
+            fr, recip, nflag, conc_share = wash_sig.get(
+                (chain, seller), (None, False, False, None))
             hflag = seller in hist_flags.get(chain, ())
             cflag = (chain, seller) in cycle_flags
             wash_pen = 0.0
@@ -581,9 +656,20 @@ def compute_seller_scores(store, date: str) -> int:
                     score, a_gate = 89.0, "capped_no_T2_evidence"
             top_tx = int(row.get("top_payer_tx") or 0)
             top_share = (top_tx / tx) if tx and top_tx else 0.0
+            # v5 (M7): the concentration scan's VOLUME share caps exactly like
+            # the snapshot's count share — a cap with the number recorded,
+            # never conduct.
+            if conc_share is not None:
+                top_share = max(top_share, conc_share)
+            # v5 (M8): would this seller still clear B with its self-served
+            # signals (endpoint health + domain age) at the unlisted
+            # baselines (10 + 8)? If not, the listing metadata is what made
+            # the B, and only merona-measured evidence may confirm it.
+            neutral = score - endpoint - dom_pts + 18.0
+            self_served_lift = bool(listed and neutral < SELLER_B_MIN)
             grade, letter_note = _seller_letter(
                 score, tx, payers, self_ratio, nflag, recip, hflag, cflag,
-                t2_ok, top_share)
+                t2_ok, top_share, self_served_lift)
             if top_tx:
                 components_top = round(top_share, 4)
             else:
@@ -599,6 +685,14 @@ def compute_seller_scores(store, date: str) -> int:
                           "signals_live": _signals_live(chain)}
             if a_gate:
                 components["a_gate"] = a_gate
+            if domain_note:
+                components["domain_note"] = domain_note
+            if conc_share is not None:
+                components["top_payer_vol_share"] = round(conc_share, 4)
+            if (chain, seller) in on_cycle and not cflag:
+                # v5 (H7): on a payment cycle but NOT net-flow balanced — a
+                # warn, not a penalty; the reader sees the structure.
+                components["warn"] = ["on_cycle_unbalanced"]
             if wash_pen or nflag or hflag or cflag:
                 components["wash_penalty"] = round(-wash_pen, 1)
                 components["wash"] = {

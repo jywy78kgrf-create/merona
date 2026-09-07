@@ -303,3 +303,54 @@ caught.
 post-deploy nightly (BlockRun alone), pending whatever else the wider scan
 now catches that the curated CSV never listed. Pinned in
 `indexer/tests/test_wash_concentration.py`.
+
+## v5 — the one-universe release (2026-09-02)
+
+Triggered by the 2026-09-02 red-team review. Four changes; the numeric rubric
+is untouched and scores stay comparable across versions.
+
+**(a) Scoped input (H5).** `seller_aggregates.csv` / `payer_aggregates.csv`
+are now written from settlements whose facilitator is a registry relayer for
+that chain — the exact set every wash detector screens. Before this the
+snapshot aggregated every EIP-3009 transfer, so anyone could submit their own
+`transferWithAuthorization` calls (gas only) and earn breadth, loyalty, scale
+and longevity on rows nothing ever examined. Chains without a registry are
+not scorable and no longer appear in the file; `snapshot_meta.json` records
+`aggregates_scope`. Expect the seller universe to shrink on the first v5
+snapshot; that is the mirage leaving, not commerce.
+
+**(b) Concentration is a cap, not conduct (M7).** The single-payer scan
+persists `top_payer_vol_share` (in the signal's thresholds blob) and no
+longer sets `flagged` — that column meant "live wash signal" to the scorer,
+which turned a 95 %-concentrated seller into F / DECLINE. Anyone can make a
+small seller concentrated by pushing volume at it. The scan also merges onto
+the funded-lookback row it shares a key with instead of overwriting it. The
+share now caps the letter at B (`concentration_capped`) exactly like the
+snapshot's count share.
+
+**(c) Platform hosts earn no domain age; self-served lifts cap at C (M8).**
+RDAP walks to the registrable apex, so `anything.vercel.app` inherited the
+platform's 2019 registration for the full 20 points. Domains on a
+shared-hosting apex (`PLATFORM_APEXES`, suffix-matched) earn 0 with
+`domain_note: platform_hosted_no_age_credit`. Separately: endpoint health and
+domain age are the seller's own server describing itself. If a seller clears
+B only because of them — it would not at the unlisted baselines — the letter
+is C with `self_served_capped` unless merona's own census evidence (T2+)
+backs it.
+
+**(d) On-cycle warn and a two-hop funding walk (H7).** Wallets inside a
+non-trivial SCC that are *not* net-flow balanced are recorded (`on_cycle`
+row) and surfaced as `components.warn: ["on_cycle_unbalanced"]` — no
+penalty; a ring that retains a few percent per hop evades the balance flag
+by design and a reader deserves to see the structure. The funded-payer
+lookback now walks two hops of USDC transfers (seller → X → payer) under a
+per-chain wall budget (`WASH_FUNDING_HOPS`, `WASH_FUNDING_FANOUT`,
+`WASH_FUNDING_HOP_BUDGET_S`) and records `funding_hops` actually achieved.
+The balance threshold is unchanged.
+
+Known limits, stated rather than papered over: a ring closed off-rail (the
+return leg by plain `transfer()`) still produces no cycle edge; the two-hop
+walk is bounded by fan-out and budget, so a mule beyond the fan-out cut is
+not reached; concentration needs one payer ≥ 95 %, so two payers at 50/50
+pass. These are detection limits of a public, recomputable method — they
+are listed here so no reader mistakes "not flagged" for "clean".

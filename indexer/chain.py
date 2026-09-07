@@ -21,6 +21,26 @@ class RpcError(RuntimeError):
     pass
 
 
+# RPC error fragments that a SMALLER block range fixes — get_logs_chunked
+# halves and retries on any of these. Includes response-SIZE caps (Base says
+# "Response is too big" when a window matches too many USDC logs — the miss
+# that failed the live pulse every ~10min on 2026-08-24, because "big" wasn't
+# here) and 429 throttle (a smaller query is cheaper and clears it).
+_SPLITTABLE_ERR = ("range", "too large", "too big", "limit", "more than",
+                   "exceed", "response size", "payload", "429")
+# The subset that is DETERMINISTIC — retrying the identical query can never
+# help, so _call raises immediately and lets the caller split now instead of
+# burning max_retries backoffs first. Deliberately excludes 429 and bare
+# "limit" (those are throttles that backoff genuinely clears).
+_DETERMINISTIC_ERR = ("range", "too large", "too big", "more than",
+                      "response size", "payload")
+
+
+def _err_has(msg: str, fragments) -> bool:
+    m = msg.lower()
+    return any(f in m for f in fragments)
+
+
 class ChainClient:
     def __init__(self, url: str, *, max_range: int = 10_000,
                  timeout: int = 45, max_retries: int = 6,
@@ -60,8 +80,10 @@ class ChainClient:
                 return body["result"]
             except (requests.RequestException, RpcError, ValueError) as e:
                 last = e
-                # do not retry a deterministic "range too large" — caller splits
-                if isinstance(e, RpcError) and "range" in str(e).lower():
+                # do not retry a deterministic range/size error — retrying the
+                # identical query can't help; raise so the caller splits now
+                if isinstance(e, RpcError) and _err_has(str(e),
+                                                        _DETERMINISTIC_ERR):
                     raise
                 time.sleep(wait)
         raise RpcError(f"{method} failed after {self.max_retries} tries: {last}")
@@ -92,6 +114,70 @@ class ChainClient:
         Used to x402-scope the EIP-3009 superset: a settlement is x402 only if
         tx.from is a known facilitator relayer."""
         return self._call("eth_getTransactionByHash", [tx_hash])
+
+    def _batch_call(self, method: str, params_list: list) -> list:
+        """One HTTP request carrying len(params_list) JSON-RPC calls of `method`.
+        Returns results in the SAME ORDER as params_list; a per-call error or a
+        missing response yields None for that slot (the caller decides what an
+        unknown result means). Same retry/backoff as _call — a whole-batch
+        transport failure retries; individual nulls do not. This is what turns
+        thousands of sequential eth_getTransactionByHash round trips (the live
+        pulse's wall-clock cost) into a handful of requests."""
+        if not params_list:
+            return []
+        base = self._id + 1
+        reqs = [{"jsonrpc": "2.0", "id": base + k, "method": method,
+                 "params": p} for k, p in enumerate(params_list)]
+        self._id = base + len(params_list) - 1
+        last: Exception | None = None
+        for attempt in range(self.max_retries):
+            wait = min(2 ** attempt, 30)
+            try:
+                r = self.session.post(self.url, json=reqs, timeout=self.timeout)
+                if r.status_code in (429, 500, 502, 503, 504):
+                    ra = r.headers.get("Retry-After", "")
+                    if ra.isdigit():
+                        wait = max(wait, min(int(ra), 60))
+                    raise RpcError(f"http {r.status_code}")
+                body = r.json()
+                if isinstance(body, dict):
+                    # some providers answer a bad batch with a single error obj
+                    if "error" in body:
+                        err = body["error"]
+                        msg = (err.get("message", str(err))
+                               if isinstance(err, dict) else str(err))
+                        raise RpcError(msg)
+                    body = [body]
+                by_id = {item["id"]: item for item in body
+                         if isinstance(item, dict) and "id" in item}
+                out = []
+                for k in range(len(params_list)):
+                    item = by_id.get(base + k)
+                    out.append(item.get("result") if isinstance(item, dict)
+                               and "error" not in item else None)
+                return out
+            except (requests.RequestException, RpcError, ValueError) as e:
+                last = e
+                time.sleep(wait)
+        raise RpcError(f"{method} batch failed after "
+                       f"{self.max_retries} tries: {last}")
+
+    def get_transactions_from(self, tx_hashes, batch_size: int = 100) -> dict:
+        """{tx_hash_lower: from_lower_or_""} for many txs, in batched JSON-RPC
+        calls instead of one round trip each. A tx whose result is missing or
+        errored maps to "" (unknown submitter) — the caller must not x402-scope
+        an unknown from (undercounting live is acceptable, overcounting is not,
+        same discipline as the old per-tx path)."""
+        out: dict[str, str] = {}
+        uniq = list(dict.fromkeys(h.lower() for h in tx_hashes))
+        for i in range(0, len(uniq), max(1, batch_size)):
+            chunk = uniq[i:i + batch_size]
+            results = self._batch_call("eth_getTransactionByHash",
+                                       [[h] for h in chunk])
+            for h, res in zip(chunk, results):
+                out[h] = ((res.get("from") or "").lower()
+                          if isinstance(res, dict) else "")
+        return out
 
     def get_block_transactions(self, block: int):
         """Every transaction in a block as full objects (each carries `hash` and
@@ -126,12 +212,9 @@ class ChainClient:
                     "fromBlock": hex(lo), "toBlock": hex(hi),
                     "address": address, "topics": topics}])
             except RpcError as e:
-                msg = str(e).lower()
-                # 429 splits too: on throughput-capped keyed RPCs a smaller
-                # range is a cheaper query, which is what clears the throttle
-                if ("range" in msg or "too large" in msg or "limit" in msg
-                        or "more than" in msg or "429" in msg) and span > 0:
-                    # halve and retry the lower half; upper half re-loops
+                # range caps, response-SIZE caps, and 429 throttle all yield to
+                # a smaller block span — halve the lower half; upper half re-loops
+                if _err_has(str(e), _SPLITTABLE_ERR) and span > 0:
                     self.max_range = max(1, (span + 1) // 2)
                     continue
                 raise

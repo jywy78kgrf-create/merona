@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>The Real Seller Index — merona</title>
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;800;900&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<style>
+/* merona porcelain design system — see dashboard/DESIGN.md */
+:root{--bg:#f8faf9;--ink:#0d1b18;--muted:#505f58;--line:rgba(13,27,24,.13);--accent:#0f9f7a;--accent2:#34d399;--accent3:#6554e8;--coral:#b8544a;--card:rgba(255,255,255,.84);--mint:#12cf8b;--bad:#d0452f;--grey:#b9c6bf}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;font-family:Inter,ui-sans-serif,system-ui,sans-serif;font-weight:500;color:#46564d;line-height:1.5;text-rendering:optimizeLegibility;-webkit-font-smoothing:antialiased;background:radial-gradient(circle at 72% 8%,rgba(52,211,153,.16),transparent 32%),radial-gradient(circle at 18% 82%,rgba(101,84,232,.10),transparent 30%),var(--bg);overflow-x:hidden}
+a{color:inherit;text-decoration:none}
+code,pre,.mono{font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Consolas,monospace}
+.wrap{width:min(1060px,calc(100% - 40px));margin:0 auto;position:relative;z-index:2}
+/* compact porcelain header */
+.nav{position:sticky;top:0;z-index:20;background:rgba(248,250,249,.9);backdrop-filter:blur(18px);border-bottom:1px solid var(--line)}
+.nav-inner{height:76px;display:flex;align-items:center;justify-content:space-between;gap:16px}
+.brand{display:flex;gap:12px;align-items:center;min-width:0}
+.mark{flex:none;width:44px;height:44px;border-radius:13px;background:#14161c;color:#fff;display:flex;align-items:center;justify-content:center;line-height:1;font-weight:900;font-size:22px;letter-spacing:-.02em;box-shadow:0 10px 26px rgba(13,27,24,.22)}
+.mark i{font-style:normal;color:#5eead4}
+.brand-text{display:flex;flex-direction:column;gap:3px;min-width:0}
+.brand-row{display:flex;align-items:baseline;gap:12px;white-space:nowrap}
+.brand-row b{font-weight:900;font-size:22px;letter-spacing:-.05em;line-height:1;color:var(--ink)}
+.brand-row span{font-family:"JetBrains Mono",ui-monospace,monospace;font-weight:700;font-size:11px;letter-spacing:.34em;text-transform:uppercase;color:var(--coral)}
+.links{display:flex;gap:18px;color:var(--muted);font-size:12.5px;flex-wrap:nowrap}
+.links a{white-space:nowrap;position:relative}
+.links a:after{content:"";position:absolute;left:0;bottom:-5px;width:0;height:2px;border-radius:2px;background:linear-gradient(90deg,var(--accent),var(--accent3));transition:width .22s ease}
+.links a:hover{color:var(--ink)}.links a:hover:after{width:100%}
+.links a.active{color:var(--ink);font-weight:900}.links a.active:after{width:100%}
+/* section head */
+.pagehead{padding:46px 0 6px}
+.eyebrow-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.eyebrow{font-family:"JetBrains Mono",ui-monospace,monospace;font-weight:700;font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:var(--accent)}
+.pagehead h1{font-size:clamp(34px,5vw,54px);line-height:.98;letter-spacing:-.05em;margin:14px 0 14px;color:var(--ink);font-weight:900;text-wrap:balance}
+.caption{color:#4b5b53;font-weight:500;max-width:680px;line-height:1.55;margin:0;font-size:13.5px}
+.badge{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:9px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;border-radius:999px;padding:4px 10px;display:inline-block;white-space:nowrap}
+.badge-mint{color:var(--accent);border:1px solid rgba(15,159,122,.35);background:rgba(52,211,153,.12)}
+/* mono as-of chip */
+.asof{display:inline-block;margin-top:14px;font-family:"JetBrains Mono",monospace;font-size:10px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:4px 9px;background:rgba(255,255,255,.6);font-variant-numeric:tabular-nums}
+.asof b{color:var(--ink);font-weight:700}
+.asof a{color:var(--accent3);text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px}
+.asof a:hover{color:var(--accent)}
+h2.section{font-size:clamp(20px,2.6vw,27px);letter-spacing:-.04em;font-weight:900;color:var(--ink);margin:46px 0 14px;scroll-margin-top:96px}
+/* headline stat — porcelain card */
+.headline{background:var(--card);border:1px solid var(--line);border-radius:22px;padding:22px 24px;margin-top:26px;backdrop-filter:blur(12px);box-shadow:0 14px 40px rgba(101,84,232,.07);transition:transform .22s ease,box-shadow .22s ease}
+.headline:hover{transform:translateY(-3px);box-shadow:0 24px 60px rgba(101,84,232,.13)}
+.headline .big{font-size:clamp(28px,4vw,40px);font-weight:900;letter-spacing:-.05em;color:var(--ink);font-variant-numeric:tabular-nums;line-height:1.05}
+.headline .bigsub{color:#46564d;font-size:13.5px;margin-top:8px;font-weight:500}
+.headline .bigsub b{color:var(--ink);font-weight:700;font-variant-numeric:tabular-nums}
+.headline .unavail{color:var(--muted);font-family:"JetBrains Mono",monospace;font-size:12px}
+/* ladder tables — white glass rows, hairline borders */
+.tblwrap{overflow-x:auto;margin:0 0 8px;border:1px solid var(--line);border-radius:18px;background:rgba(255,255,255,.8);box-shadow:0 8px 24px rgba(101,84,232,.05)}
+table.ladder{border-collapse:collapse;width:100%;font-size:13px;min-width:560px}
+table.ladder th,table.ladder td{padding:9px 14px;text-align:left;border-bottom:1px solid var(--line)}
+table.ladder td{color:#46564d;font-weight:500;transition:background .2s ease}
+table.ladder tr:hover td{background:rgba(255,255,255,.95)}
+table.ladder tr:last-child td{border-bottom:none}
+table.ladder th{font-family:"JetBrains Mono",monospace;font-size:9px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);font-weight:700;background:rgba(13,27,24,.03)}
+table.ladder td.tier{font-weight:700;text-transform:capitalize;color:var(--ink)}
+table.ladder td.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;font-weight:700;color:var(--ink)}
+table.ladder td.vol{text-align:right;font-variant-numeric:tabular-nums;color:#0c7c60;white-space:nowrap;font-family:"JetBrains Mono",monospace;font-size:11.5px;font-weight:600}
+.chainlabel{font-family:"JetBrains Mono",monospace;font-size:9.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--accent3);margin:18px 0 7px;font-weight:700}
+.loading,.unavail{color:var(--muted);font-family:"JetBrains Mono",monospace;font-size:12px;padding:10px 2px}
+.unavail a{color:var(--accent3);text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px}
+/* cite box — ink card, mint action */
+.cite{background:#14161c;color:#e7efeb;border-radius:20px;padding:18px 20px;margin-top:8px;box-shadow:0 14px 40px rgba(13,27,24,.18)}
+.cite .k{font-family:"JetBrains Mono",monospace;font-size:8.5px;letter-spacing:.14em;text-transform:uppercase;color:#8fa69d;margin-bottom:8px;font-weight:700}
+.cite .txt{font-size:13.5px;line-height:1.6;font-weight:500}
+.cite .row{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:12px}
+.cite button{font-family:"JetBrains Mono",monospace;font-size:11px;letter-spacing:.06em;font-weight:700;color:#14161c;background:#5eead4;border:none;border-radius:999px;padding:8px 14px;cursor:pointer;transition:background .18s ease,transform .18s ease}
+.cite button:hover{background:#8bf5cc;transform:translateY(-1px)}
+.cite button.copied{background:#f8faf9}
+.cite .meta{font-family:"JetBrains Mono",monospace;font-size:10px;color:#8fa69d;font-variant-numeric:tabular-nums}
+.cite a{color:#5eead4;text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px}
+/* prose */
+.doc{margin-top:4px}
+.doc p{margin:0 0 13px;font-size:13.5px;color:#46564d;font-weight:500;line-height:1.55}
+.doc ul{margin:0 0 13px;padding-left:22px;font-size:13.5px}
+.doc li{margin:5px 0}
+.doc b{font-weight:600;color:var(--ink)}
+.doc code{font-family:"JetBrains Mono",monospace;font-size:12px;color:#0c7c60;background:rgba(52,211,153,.09);padding:1px 5px;border-radius:5px}
+.doc a{color:var(--accent3);text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px;transition:color .18s ease}
+.doc a:hover{color:var(--accent)}
+/* tier definitions — glass rows */
+.tierdefs{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:4px 16px;margin:0 0 14px;backdrop-filter:blur(12px);box-shadow:0 8px 24px rgba(101,84,232,.05)}
+.tierdefs div{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--line);font-size:13px}
+.tierdefs div:last-child{border-bottom:none}
+.tierdefs .tn{font-weight:700;text-transform:capitalize;color:var(--ink)}
+.tierdefs .tb{color:var(--muted);font-family:"JetBrains Mono",monospace;font-size:11px;text-align:right;font-variant-numeric:tabular-nums}
+/* pre-footer voice strip (disclaimers kept verbatim) */
+.voice{margin-top:56px;font-family:"JetBrains Mono",monospace;font-size:10.5px;color:var(--muted);border-top:1px solid var(--line);padding-top:14px;line-height:1.7}
+.voice a{color:var(--accent3);text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px}
+.voice a:hover{color:var(--accent)}
+/* porcelain footer (verbatim from dashboard/index.html) */
+.footer{position:relative;z-index:2;border-top:1px solid var(--line);color:var(--muted);padding:30px 0 46px;background:rgba(248,250,249,.92);margin-top:26px}
+.footer-inner{display:flex;justify-content:space-between;gap:18px;flex-wrap:wrap;font-size:13px}
+.footlinks{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:11.5px;line-height:2.1;text-align:center;color:var(--muted);margin-bottom:20px}
+.footlinks a{color:var(--accent3);text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px;transition:color .18s ease}
+.footlinks a:hover{color:var(--accent)}
+.footlinks .sep{opacity:.5;margin:0 6px}
+.footlinks .foottag{display:block;margin-bottom:6px;color:#3c4a45}
+@media(max-width:980px){.links{display:none}.nav-inner{height:66px}.mark{width:40px;height:40px;font-size:20px}.brand-row b{font-size:20px}.brand-row span{letter-spacing:.2em}}
+@media(max-width:620px){.brand-row span{display:none}.wrap{width:min(100% - 26px,1060px)}}
+</style>
+</head>
+<body>
+
+<header class="nav"><div class="wrap nav-inner">
+  <a class="brand" href="/">
+    <span class="mark">m<i>.</i></span>
+    <span class="brand-text">
+      <span class="brand-row"><b>merona</b><span>x402 settlement index</span></span>
+    </span>
+  </a>
+  <nav class="links"><a href="/">Home</a><a href="/dashboard">Dashboard</a><a href="/findings">Findings</a><a href="/delivery">Delivery audit</a><a href="/mismatches">Mismatches</a><a class="active" href="/real-seller-index">Real Seller Index</a><a href="https://api.merona.io" rel="noopener">API</a></nav>
+</div></header>
+
+<main>
+<div class="wrap">
+<div class="pagehead">
+  <div class="eyebrow-row"><span class="eyebrow">real seller index</span><span class="badge badge-mint">CITABLE</span></div>
+  <h1>The Real Seller Index</h1>
+  <p class="caption">How many x402 sellers are real, at every evidence bar &#8212; updated nightly, anchored on-chain.</p>
+  <div class="asof" id="asofLine">Machine-readable: <a href="/real-seller-index.json">/real-seller-index.json</a></div>
+</div>
+
+<div class="headline" id="headlineBox">
+  <div class="loading">Loading&#8230;</div>
+</div>
+
+<h2 class="section">The ladder</h2>
+<div id="laddersBox">
+  <div class="loading">Loading&#8230;</div>
+</div>
+
+<h2 class="section">Cite this</h2>
+<div class="cite" id="citeBox">
+  <div class="k">Citation</div>
+  <div class="txt" id="citeTxt">Loading&#8230;</div>
+  <div class="row">
+    <button id="copyBtn" type="button">Copy citation</button>
+    <span class="meta" id="citeAsOf"></span>
+  </div>
+  <div class="row">
+    <span class="meta">Machine-readable: <a href="/real-seller-index.json">/real-seller-index.json</a> &#8212; stable URL, updated nightly, CC BY 4.0.</span>
+  </div>
+</div>
+
+<h2 class="section" id="method">Method</h2>
+<div class="doc">
+  <p><b>x402-scoped, not the raw gasless-USDC superset.</b> Every USDC
+  transfer authorized via EIP-3009 (the "gasless" signature standard x402
+  also uses) is easy to count and easy to over-claim from &#8212; plenty of
+  gasless USDC moves for reasons that have nothing to do with x402 commerce.
+  This index only counts a settlement if its <b>facilitator address is in
+  merona's reviewed relayer registry</b> &#8212; the same x402-scoped
+  definition the dashboard's headline seller count uses. That distinction is
+  the whole point of merona: publishing the bigger, easier superset number
+  under an "x402 economy" label is exactly the kind of inflation this index
+  exists to correct, so a raw-superset count is never shown here, even
+  labeled.</p>
+  <p><b>What counts as a payer.</b> A seller's payer count is <b>distinct
+  external payers</b> &#8212; unique wallets that paid that seller, excluding
+  the seller's own address. A wallet paying itself never counts as demand;
+  it is filtered out before any tier is computed, not after.</p>
+  <p><b>The tiers.</b> Each tier is an evidence bar a seller must clear on
+  BOTH distinct external payers and lifetime USDC volume &#8212; a seller
+  with one large payer does not outrank one with many small, real ones:</p>
+  <div class="tierdefs" id="tierDefs">
+    <div><span class="tn">any</span><span class="tb">every seller ever paid &#8212; no bar</span></div>
+    <div><span class="tn">active</span><span class="tb">&#8805;2 payers &#183; &#8805;$1 lifetime</span></div>
+    <div><span class="tn">established</span><span class="tb">&#8805;3 payers &#183; &#8805;$5 lifetime</span></div>
+    <div><span class="tn">substantial</span><span class="tb">&#8805;5 payers &#183; &#8805;$10 lifetime</span></div>
+    <div><span class="tn">busy</span><span class="tb">&#8805;10 payers &#183; &#8805;$50 lifetime</span></div>
+  </div>
+  <p><b>Honest caveats.</b> This is a <b>witnessed regime</b>: the counts
+  reflect what merona's own indexer has observed on-chain since it started
+  covering each chain, not a claim of complete pre-history. And chains
+  without a facilitator registry (currently Avalanche, Optimism, Arbitrum)
+  are <b>excluded from this index entirely</b> rather than scored against the
+  raw superset and mislabeled &#8212; see the
+  <a href="/findings#coverage">cross-chain coverage audit</a> for what merona
+  can and cannot attribute there.</p>
+</div>
+
+<h2 class="section" id="verify">Verify</h2>
+<div class="doc">
+  <p>Every nightly snapshot behind this index is <b>content-addressed</b>:
+  hashed with SHA-256, the hash pushed to the public
+  <a href="https://github.com/jywy78kgrf-create/merona-anchors">merona-anchors</a>
+  repo, and then <b>anchored on Base via EAS</b> (the on-chain attestation
+  registry) &#8212; git proves priority through GitHub's own timestamp, the
+  chain proves it through consensus, and each ledger can check the other
+  byte-for-byte.</p>
+  <p>The <a href="https://github.com/jywy78kgrf-create/merona/tree/main/conformance">conformance verifier</a>
+  walks that chain of custody using nothing but the Python standard library
+  and public infrastructure &#8212; GitHub's raw content CDN and a public
+  Base RPC &#8212; and never fetches anything from a merona server while
+  doing it.</p>
+  <p><b>What this proves:</b> the evidence snapshot behind a given number
+  existed, is byte-identical to what was hashed, and was anchored on Base at
+  a specific, independently-checkable time &#8212; integrity and timestamp.
+  <b>What it does not prove:</b> that today's scoring code would reproduce
+  the same tier boundaries from that snapshot &#8212; recomputing the actual
+  counts needs the dataset and the scoring code, which the verifier
+  deliberately does not fetch.</p>
+</div>
+
+<div class="voice">
+  <a href="https://github.com/jywy78kgrf-create/merona">GitHub &#8212; merona</a> &#183;
+  <a href="https://github.com/jywy78kgrf-create/merona-anchors">GitHub &#8212; merona-anchors</a><br>
+  Recorded facts, not accusations &#183; signals, not guarantees &#183; not financial advice.
+</div>
+</div>
+</main>
+
+<footer class="footer"><div class="wrap">
+  <div class="footlinks">
+    <span class="foottag">Scoped, not superset — the raw EIP-3009 firehose overstates dollars ~100×.</span>
+    <a href="https://github.com/jywy78kgrf-create/merona" rel="noopener">Methodology</a><span class="sep">·</span><a href="https://base.easscan.org/address/0x644678AD37833C0d52f0170f1F73A5e62Bc3e6d5" rel="noopener">On-chain anchors</a><span class="sep">·</span><a href="/findings" rel="noopener">Findings</a><span class="sep">·</span><a href="/delivery" rel="noopener">Paid delivery audit</a><span class="sep">·</span><a href="/mismatches.json" rel="noopener">payTo mismatch feed — free</a><span class="sep">·</span><a href="https://smithery.ai/servers/michaelfitz/merona" rel="noopener">MCP on Smithery</a><span class="sep">·</span><a href="/editorial" rel="noopener">Editorial</a><span class="sep">·</span><a href="/privacy" rel="noopener">Privacy</a><span class="sep">·</span><a href="/terms">Terms</a><span class="sep">·</span><a href="mailto:hello@merona.io">Contact</a>
+    <br>On an unattributed chain? <a href="https://github.com/jywy78kgrf-create/merona/blob/main/registrar/SELF-DECLARATION.md" rel="noopener">Declare your relayer key</a> — free · signature-verified · retroactive
+  </div>
+  <div class="footer-assent" style="width:min(1220px,calc(100% - 40px));margin:0 auto 12px;font-size:12.5px;color:var(--muted);line-height:1.55">By using this site, its API, or its MCP server, you agree to the <a href="/terms" style="color:var(--accent);text-decoration:underline">Terms of Service</a> and <a href="/privacy" style="color:var(--accent);text-decoration:underline">Privacy&nbsp;Policy</a>.</div>
+  <div class="footer-inner"><span>merona · x402 settlement index</span><span class="mono">measured, not claimed · verify before acting · <span id="ftAsof">as of snapshot #44, 2026-08-19</span></span></div>
+</div></footer>
+
+<script>
+(function(){
+  var $=function(id){return document.getElementById(id)};
+  var esc=function(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];
+  })};
+  var comma=function(n){ return (typeof n==='number'?Math.round(n):n).toLocaleString('en-US'); };
+  var shortUsd=function(n){ n=Number(n)||0;
+    return n>=1e6?'$'+(n/1e6).toFixed(2)+'M':n>=1e3?'$'+(n/1e3).toFixed(1)+'k':'$'+Math.round(n); };
+  var fmtDate=function(s){
+    if(!s) return 'unknown date';
+    try{ var d=new Date(s.length<=10?s+'T00:00:00Z':s);
+      if(isNaN(d.getTime())) return s;
+      return d.toLocaleDateString('en-US',{day:'2-digit',month:'short',year:'numeric',timeZone:'UTC'});
+    }catch(e){ return s; }
+  };
+  var thresh=function(t){
+    return (t.min_payers===0&&t.min_usd===0) ? 'any payment'
+      : '≥'+comma(t.min_payers)+' payers · ≥$'+comma(t.min_usd);
+  };
+
+  function renderLadder(chain, tiers){
+    var rows=tiers.map(function(t){
+      return '<tr><td class="tier">'+esc(t.tier)+'</td><td>'+thresh(t)+'</td>'
+        +'<td class="num">'+comma(t.sellers)+'</td>'
+        +'<td class="vol">'+shortUsd(t.volume_usd)+'</td></tr>';
+    }).join('');
+    return '<div class="chainlabel">'+esc(chain)+'</div>'
+      +'<div class="tblwrap"><table class="ladder"><thead><tr>'
+      +'<th>Tier</th><th>Evidence bar</th><th style="text-align:right">Sellers</th>'
+      +'<th style="text-align:right">Volume</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
+  }
+
+  function byTier(tiers, name){
+    for(var i=0;i<tiers.length;i++){ if(tiers[i].tier===name) return tiers[i]; }
+    return null;
+  }
+
+  function render(feed){
+    var chains=feed.chains||{};
+    var base=(chains.base&&chains.base.tiers)||[];
+
+    // headline
+    if(base.length){
+      var active=byTier(base,'active'), any=byTier(base,'any');
+      var html='<div class="big">'+(active?comma(active.sellers):'&#8212;')+' active x402 sellers on Base</div>';
+      if(active&&any&&active.sellers){
+        var ratio=(any.sellers/active.sellers);
+        html+='<div class="bigsub"><b>'+comma(any.sellers)+'</b> addresses have ever received an '
+          +'x402 payment &#8212; <b>'+ratio.toFixed(1)+'×</b> fewer clear the two-payer/$1 evidence bar.</div>';
+      }
+      $('headlineBox').innerHTML=html;
+    } else {
+      $('headlineBox').innerHTML='<div class="unavail">Base tier data temporarily unavailable.</div>';
+    }
+
+    // ladders: Base first (full table), then any other scoped chains
+    var order=['base'].concat(Object.keys(chains).filter(function(c){return c!=='base'}).sort());
+    var out='';
+    order.forEach(function(ch){
+      var tiers=chains[ch]&&chains[ch].tiers;
+      if(Array.isArray(tiers)&&tiers.length) out+=renderLadder(ch,tiers);
+    });
+    $('laddersBox').innerHTML=out || '<div class="unavail">No chain data available yet.</div>';
+
+    // cite box
+    $('citeTxt').textContent=feed.citation||'citation unavailable';
+    $('citeAsOf').textContent='as of '+fmtDate(feed.as_of)+(feed.license?(' · '+feed.license):'');
+    $('asofLine').innerHTML='As of <b>'+esc(fmtDate(feed.as_of))+'</b> &#183; Machine-readable: '
+      +'<a href="/real-seller-index.json">/real-seller-index.json</a>';
+  }
+
+  function showUnavailable(){
+    var msg='<div class="unavail">The live feed is temporarily unavailable (the nightly '
+      +'snapshot may not have generated it yet). Try again shortly, or read '
+      +'<a href="/real-seller-index.json">/real-seller-index.json</a> directly.</div>';
+    $('headlineBox').innerHTML=msg;
+    $('laddersBox').innerHTML=msg;
+    $('citeTxt').textContent='unavailable';
+  }
+
+  fetch('/real-seller-index.json',{cache:'no-store'}).then(function(r){
+    if(!r.ok) throw new Error('not ok: '+r.status);
+    return r.json();
+  }).then(render).catch(function(e){
+    console.error('[merona] real-seller-index feed failed:', e);
+    showUnavailable();
+  });
+
+  $('copyBtn').addEventListener('click',function(){
+    var txt=$('citeTxt').textContent;
+    var done=function(){
+      $('copyBtn').textContent='Copied';
+      $('copyBtn').classList.add('copied');
+      setTimeout(function(){ $('copyBtn').textContent='Copy citation'; $('copyBtn').classList.remove('copied'); },1600);
+    };
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(txt).then(done).catch(function(){});
+    } else {
+      var ta=document.createElement('textarea');
+      ta.value=txt; ta.style.position='fixed'; ta.style.opacity='0';
+      document.body.appendChild(ta); ta.select();
+      try{ document.execCommand('copy'); done(); }catch(e){}
+      document.body.removeChild(ta);
+    }
+  });
+})();
+</script>
+<script>
+/* nav: drop the links (and right-side chips) to the merona / x402-index baseline — measured, not guessed */
+(function(){
+function alignNav(){
+  var wb=document.querySelector('.brand-row b'),links=document.querySelector('.links');
+  if(!wb||!links)return;
+  var la=links.querySelector('a'),extra=document.querySelector('.statusrow');
+  if(!la)return;
+  links.style.transform='none';if(extra)extra.style.transform='none';
+  if(getComputedStyle(links).display==='none')return;
+  var d=(wb.getBoundingClientRect().bottom-1)-(la.getBoundingClientRect().bottom-1.5);
+  var dd=Math.max(-18,Math.min(18,d));
+  links.style.transform='translateY('+dd+'px)';if(extra)extra.style.transform='translateY('+dd+'px)';
+}
+alignNav();addEventListener('resize',alignNav);
+if(document.fonts&&document.fonts.ready)document.fonts.ready.then(alignNav);
+})();
+</script>
+</body>
+</html>

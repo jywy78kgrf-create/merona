@@ -44,7 +44,7 @@ def _seed(store, facilitator=RELAYER):
     each; each wallet→hub $197. Every ring node balances within 2%.
     Plus: honest fan-in sellers, a balanced pass-through, an imbalanced
     2-cycle (reciprocal territory, not cycle-flag territory)."""
-    ins = store._settlement_insert_sql(with_facilitator=True)
+    ins = store._settlement_insert_sql(with_facilitator=True, with_nonce=False)
     n = [0]
 
     def tx(payer, seller, usd, count=1):
@@ -150,7 +150,7 @@ def test_solana_ring_detected_base58(tmp_path):
     hub, leg, spoke = "So1Hub" + "x" * 26, "So1Leg" + "y" * 26, "So1Spk" + "z" * 26
     ring = {hub, leg, spoke}
     rel = "So1Relayer" + "r" * 22
-    ins = s._settlement_insert_sql(with_facilitator=True)
+    ins = s._settlement_insert_sql(with_facilitator=True, with_nonce=False)
     n = [0]
 
     def tx(payer, seller, usd, count=1):

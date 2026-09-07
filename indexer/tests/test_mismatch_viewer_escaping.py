@@ -73,9 +73,17 @@ def test_hostile_feed_renders_inert(tmp_path):
         # payloads are visible as TEXT (escaped), i.e. the data still renders
         body = pg.evaluate("document.body.innerText")
         assert "onerror" in body and "<script>" in body
-        # no href derives from feed data — all anchors are ours
+        # no href derives from feed data — all anchors are ours. The
+        # allowlist enumerates every static destination the porcelain page
+        # chrome links (nav + footer); anything else — javascript:, a feed
+        # payTo, a hostile resource URL — fails the test.
+        OURS = ("/", "#",
+                "https://api.merona.io",
+                "https://github.com/jywy78kgrf-create/merona",
+                "https://base.easscan.org/",
+                "https://smithery.ai/servers/michaelfitz/merona",
+                "mailto:hello@merona.io")
         hrefs = pg.evaluate(
             "[...document.querySelectorAll('a')].map(a=>a.getAttribute('href'))")
-        assert hrefs and all(
-            h.startswith(("/", "https://api.merona.io")) for h in hrefs)
+        assert hrefs and all(h.startswith(OURS) for h in hrefs)
         b.close()

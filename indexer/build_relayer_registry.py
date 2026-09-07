@@ -159,13 +159,22 @@ def main() -> None:
     # parsed facilitators; keys starting with "_" (provenance notes, the
     # _declaration signature block) are metadata, not networks. EVM lowercased,
     # Solana kept as-is.
-    def _merge_extra(path: Path, ids: list[str]) -> None:
+    def _merge_extra(path: Path, ids: list[str], *, declared: bool = False) -> None:
         if not path.exists():
             return
         cj = json.loads(path.read_text())
         for fid, nets in cj.get("facilitators", {}).items():
             clean = {net: lst for net, lst in nets.items()
                      if not net.startswith("_") and isinstance(lst, list)}
+            if declared and fid in registry:
+                # (L10) a self-declaration reusing an existing id (say
+                # "coinbase") must never replace that facilitator's lists:
+                # it lands under its own namespaced id instead, so the
+                # attribution it would have hijacked stays put and the
+                # declaration is still recorded.
+                print(f"[registry] declaration for existing id {fid!r} kept "
+                      f"separate as {fid + '@declared'!r}")
+                fid = fid + "@declared"
             registry[fid] = {**registry.get(fid, {}), **clean}
             ids.append(fid)
             for net, lst in clean.items():
@@ -180,7 +189,7 @@ def main() -> None:
     curated_ids: list[str] = []
     declared_ids: list[str] = []
     _merge_extra(CURATED, curated_ids)
-    _merge_extra(DECLARED, declared_ids)
+    _merge_extra(DECLARED, declared_ids, declared=True)
 
     out = {
         "source": "github.com/Merit-Systems/x402scan",

@@ -38,11 +38,34 @@ def test_entry_without_signature_fails_loudly(capsys):
     assert "no signature" in capsys.readouterr().out
 
 
-def test_declared_file_parses_and_is_empty_scaffold():
+def test_declared_file_parses_and_every_entry_verifies():
+    """The invariant is no longer 'empty' (deskcrew's verified declaration
+    landed 2026-08-16) but 'everything present is signature-valid': every
+    facilitator entry in the committed file must verify with zero failures.
+    Structural checks always run; the cryptographic check needs the registrar
+    deps and is skipped (not failed) without them."""
     j = json.loads((ROOT / "data" / "indexer"
                     / "relayer_registry_declared.json").read_text())
-    assert j["facilitators"] == {}
     assert "verify_declaration" in j["_note"]
+    entries = j.get("facilitators", {})
+    for fid, entry in entries.items():
+        decl = entry.get("_declaration") or {}
+        sigs = decl.get("signatures") or {}
+        # every declared (chain, address) must carry a signature
+        for chain, lst in entry.items():
+            if chain.startswith("_") or not isinstance(lst, list):
+                continue
+            for a in lst:
+                assert f"{chain}:{a['address']}" in sigs, (fid, chain)
+    # cryptographic verification of every present entry (deps-gated)
+    pytest.importorskip("eth_account")
+    pytest.importorskip("nacl")
+    total_checked = total_failed = 0
+    for fid, entry in entries.items():
+        c, f = verify_entry(fid, entry)
+        total_checked += c
+        total_failed += f
+    assert total_failed == 0, f"{total_failed} bad signature(s) in committed file"
 
 
 def test_evm_sign_recover_roundtrip():

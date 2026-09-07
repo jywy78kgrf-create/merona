@@ -78,7 +78,7 @@ class PoisoningSpyConn:
 
 
 def _mk_tx(store, chain):
-    ins = store._settlement_insert_sql(with_facilitator=True)
+    ins = store._settlement_insert_sql(with_facilitator=True, with_nonce=False)
     n = [0]
 
     def tx(payer, seller, usd, count=1):
@@ -121,11 +121,15 @@ def test_clean_metrics_polygon_survives_base_statement_timeout(
     real_db = s.db
 
     def trigger(sql, params):
-        # exactly the clean-metrics loop's scoped-total query (wash.py:486),
-        # matched to the FIRST (base) iteration only via the bound chain arg.
-        return (sql.startswith(
-                    "SELECT COUNT(*), COALESCE(SUM(amount),0) FROM settlements WHERE")
-                and params and params[0] == "base")
+        # exactly the clean-metrics loop's single-pass aggregate (wash.py's
+        # clean loop — one scan with FILTER clauses since 2026-08-15),
+        # matched to the FIRST (base) iteration via the bound chain arg. The
+        # scope params follow the FILTER-clause params now, so the chain is
+        # matched by value: sellers are hex addresses, so the literal "base"
+        # can only be the chain binding.
+        return (sql.startswith("SELECT COUNT(*), COALESCE(SUM(amount),0)")
+                and "FROM settlements WHERE chain=?" in sql
+                and params is not None and "base" in tuple(params))
 
     spy = PoisoningSpyConn(real_db, trigger)
     s.db = spy
@@ -304,10 +308,10 @@ def test_wash_clean_statement_timeout_raised_for_multiday_catchup():
 
 
 # --- Fix 3: the attest hang that burned to the systemd wall -----------------
-def test_run_sh_wraps_anchor_and_attest_in_timeout():
+def test_run_sh_wraps_anchor_in_timeout_and_never_attests():
     run_sh = (HERE.parent.parent / "deploy" / "run.sh").read_text()
     assert "timeout" in run_sh
-    for script in ("./deploy/anchor.sh", "./deploy/attest.sh"):
+    for script in ("./deploy/anchor.sh",):
         for line in run_sh.splitlines():
             if script in line:
                 assert line.strip().startswith("timeout "), (
@@ -319,6 +323,16 @@ def test_run_sh_wraps_anchor_and_attest_in_timeout():
                 break
         else:
             raise AssertionError(f"{script} invocation not found in run.sh")
+    # C2 (2026-09-02): the EAS attestation runs from x402-attest.service —
+    # the nightly must never invoke it (it cannot read the wallet key).
+    for line in run_sh.splitlines():
+        if line.strip().startswith("#"):
+            continue
+        assert "attest.sh" not in line, f"run.sh must not call attest.sh: {line!r}"
+    unit = (HERE.parent.parent / "deploy" / "x402-attest.service").read_text()
+    assert "deploy/attest.sh" in unit and "ExecCondition" in unit
+    idx = (HERE.parent.parent / "deploy" / "x402-index.service").read_text()
+    assert "InaccessiblePaths=-/etc/x402-attest.key" in idx
 
 
 def test_run_sh_and_deploy_scripts_are_valid_bash():

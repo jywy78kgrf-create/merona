@@ -41,6 +41,7 @@ from __future__ import annotations
 import base64
 import csv
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -56,6 +57,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "indexer"))
 from storage import open_store                      # noqa: E402
 import jcs                                           # noqa: E402 (serving/jcs.py)
+import usage_live                                    # noqa: E402 (route classifier)
+import usage_counter                                 # noqa: E402 (durable all-time)
 
 PORT = int(os.environ.get("TRUST_API_PORT", "8402"))
 RPM = float(os.environ.get("TRUST_API_RPM", "60"))
@@ -66,6 +69,10 @@ PRO_RPM = float(os.environ.get("TRUST_API_PRO_RPM", "600"))
 PRO_BURST = float(os.environ.get("TRUST_API_PRO_BURST", "120"))
 USAGE_PATH = Path(os.environ.get(
     "TRUST_API_USAGE", str(ROOT / "serving" / "trust_api_usage.jsonl")))
+# Bearer secret for the operator's private live-usage page (/usage + /usage.json).
+# Unset => the routes 404 like any unknown path, so the page's very existence
+# stays secret until a token is configured on the box.
+USAGE_VIEW_TOKEN = os.environ.get("MERONA_USAGE_TOKEN", "").strip()
 SNAP_DIR = ROOT / "data" / "indexer" / "snapshots"
 ADVERSE_PATH = ROOT / "data" / "indexer" / "adverse_findings.json"
 ANCHORS_URL = os.environ.get(
@@ -171,6 +178,55 @@ TRUST_PROXY = os.environ.get("TRUST_API_TRUST_PROXY", "1") == "1"
 # X-Forwarded-For carries CF edge IPs (or a client-spoofable chain), so the real
 # client is CF-Connecting-IP. Flipping this early lets direct callers spoof it.
 EDGE_CF = os.environ.get("EDGE_CF", "0") == "1"
+
+# M3 (2026-09-02 red-team): with EDGE_CF=1, CF-Connecting-IP was trusted for
+# ANY loopback-forwarded request — a direct-to-origin client could rotate it
+# and exhaust nothing. Caddy appends the REAL peer as the last XFF entry, so
+# the header is honoured only when that peer sits inside the Cloudflare
+# ranges (CF_RANGES_FILE, written by deploy/firewall.sh --cf-only). No file →
+# no CF trust (fall back to the real peer), never the other way round.
+CF_RANGES_FILE = os.environ.get("CF_RANGES_FILE", "/etc/x402-cf-ranges.txt")
+_CF_NETS: dict = {"loaded": False, "nets": []}
+
+
+def _cf_nets():
+    if not _CF_NETS["loaded"]:
+        _CF_NETS["loaded"] = True
+        try:
+            import ipaddress
+            nets = []
+            for ln in open(CF_RANGES_FILE).read().split():
+                try:
+                    nets.append(ipaddress.ip_network(ln.strip(), strict=False))
+                except ValueError:
+                    pass
+            _CF_NETS["nets"] = nets
+        except Exception:
+            _CF_NETS["nets"] = []
+    return _CF_NETS["nets"]
+
+
+def _peer_is_cloudflare(addr: str) -> bool:
+    try:
+        import ipaddress
+        ip = ipaddress.ip_address(addr.strip())
+    except Exception:
+        return False
+    return any(ip in n for n in _cf_nets())
+
+
+def _forwarded_client(headers, peer: str) -> str:
+    """Client IP behind the trusted local proxy: CF-Connecting-IP only when
+    EDGE_CF is on AND the real peer (rightmost XFF hop) is a Cloudflare
+    address; otherwise that rightmost hop; otherwise the socket peer."""
+    xff = headers.get("X-Forwarded-For")
+    real = xff.split(",")[-1].strip()[:45] if xff else peer
+    if EDGE_CF:
+        cf = headers.get("CF-Connecting-IP")
+        if cf and _peer_is_cloudflare(real):
+            return cf.strip()[:45]
+    return real
+
 BIND_HOST = os.environ.get("TRUST_API_HOST", "127.0.0.1")   # loopback default (LB-2)
 MAX_PATH_LOG = 120        # cap the logged path length (usage-file abuse, LB-6)
 # x402 payments (env-gated: no X402_PAYTO -> keys-only, exactly as before)
@@ -315,6 +371,21 @@ DELIVERY_PRICE_USD = float(os.environ.get("X402_PRICE_DELIVERY_USD", "0.001"))
 # before. Flip X402_FREE_MODE=0 to restore the hard paywall.
 FREE_MODE = os.environ.get("X402_FREE_MODE", "1") == "1"
 
+# Discoverable paid lanes (2026-08-18): path prefixes that REQUIRE x402 payment
+# — i.e. return a proper 402 `accepts` challenge to an unpaid probe — even while
+# X402_FREE_MODE keeps every OTHER lane free. This exists purely for machine
+# discovery: an x402 resource crawler (x402scan et al.) only indexes a URL that
+# actually 402s; a free 200 lane is invisible to it. Setting
+# X402_DISCOVERABLE_PAID="/v1/delivery/" exposes delivery as the discoverable
+# $0.001 receipt lane (the price the site already advertises as optional) while
+# trust/agent/endpoint stay free. Comma-separated prefixes; empty (default) =
+# nothing carved out, behaviour identical to before this knob existed. Only
+# takes effect when x402pay is enabled (a payTo is configured) — without one
+# there is nothing to charge, so the lane is left free rather than 401'd.
+DISCOVERABLE_PAID = tuple(
+    p.strip() for p in os.environ.get("X402_DISCOVERABLE_PAID", "").split(",")
+    if p.strip())
+
 
 def _free_pricing_note() -> str:
     if x402pay.enabled():
@@ -414,7 +485,8 @@ def _delivery_states(lines) -> dict:
         # explicit allowlist, not a denylist of the bad outcomes above — a
         # new outcome string added later defaults to "no delivery verdict"
         # rather than silently becoming adverse evidence.
-        if r.get("outcome") not in ("delivered", "settled_no_content"):
+        if r.get("outcome") not in ("delivered", "settled_no_content",
+                                    "settled_request_rejected"):
             continue
         rows.append((str(r.get("ts") or ""), chain, r))
     out: dict = {}
@@ -427,6 +499,18 @@ def _delivery_states(lines) -> dict:
                 "note": "merona paid this seller's listed endpoint with a "
                         "real x402 settlement and received well-formed "
                         "content on the dated probe."}
+        elif r["outcome"] == "settled_request_rejected":
+            out[key] = {
+                "status": "settled_request_rejected", "as_of": ts[:10],
+                "probe_url": r.get("url"),
+                "http_status": r.get("http_status"),
+                "settlement_tx": (r.get("settlement") or {}).get("transaction"),
+                "note": "on the dated probe the payment settled on-chain and "
+                        "the endpoint then returned a non-2xx status with an "
+                        "error body — the request was rejected (often "
+                        "incomplete or gated), not served. NOT a "
+                        "charged-unserved finding; a recorded fact about one "
+                        "request, cleared by a later delivering probe."}
         else:
             out[key] = {
                 "status": "charged_unserved", "as_of": ts[:10],
@@ -994,6 +1078,7 @@ def trust_lookup(chain: str, address: str) -> tuple[int, dict]:
 # never computes a new score and never invents one: absent evidence is
 # UNCERTAIN with score null, never a guess.
 TRUST_EVALUATE_MAX_BODY = 16384
+BODY_READ_TIMEOUT_S = float(os.environ.get("TRUST_API_BODY_TIMEOUT_S", "8"))
 _EVAL_SUPPORTED_CHAINS = {"base", "polygon", "solana"}
 _EVAL_CHAIN_ALIASES = {"eip155:8453": "base", "eip155:137": "polygon"}
 # letter -> score used ONLY when no numeric score exists at all (e.g. a bare
@@ -1865,8 +1950,11 @@ INDEX = {
             "manifest": "GET /mcp.json",
             "tools": "payto_check + mismatch_feed + clean_stats + "
                      "trust_score — all free (optional x402 receipts)"},
-    "auth": "X-API-Key header, or pay per call via x402 (X-PAYMENT) when "
-            "enabled — no key, no signup",
+    "pricing": "free — no key, no signup. Optional: attach an X-PAYMENT "
+               "header ($0.001 via x402) for a settlement-receipted response. "
+               "Pro is a separate bulk/history tier ($300/mo).",
+    "auth": "none required (free). X-API-Key for Pro; optional X-PAYMENT for "
+            "an x402 receipt.",
     "verification": "every score carries the snapshot sha256 + public anchor "
                     "so it can be independently re-derived",
 }
@@ -1876,65 +1964,91 @@ INDEX = {
 # agents (no text/html in Accept) keep getting the JSON index untouched.
 LANDING_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>m.Score API — merona</title><style>
-:root{--bg:#0d0b11;--ink:#efe9e2;--sub:#8a8095;--teal:#2fd6c3;--amber:#eda23e;
---vio:#a98ae0;--line:rgba(239,233,226,.12)}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);
-font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;
-font-size:13px;line-height:1.65;-webkit-font-smoothing:antialiased}
-.wrap{max-width:760px;margin:0 auto;padding:44px 22px 60px}
-.brand{display:flex;align-items:center;gap:12px;margin-bottom:6px}
-.mark{width:34px;height:34px;border-radius:9px;background:#efe9e2;color:#0d0b11;
-display:flex;align-items:center;justify-content:center;font-weight:700;
-font-size:19px;position:relative}
-.mark i{position:absolute;right:5px;bottom:5px;width:6px;height:6px;
-border-radius:2px;background:#0fa88c;font-style:normal}
-h1{font-size:19px;margin:0;font-weight:600}
-.tag{color:var(--sub);margin:0 0 18px}
-h2{font-size:11px;letter-spacing:.22em;text-transform:uppercase;
-color:var(--sub);margin:30px 0 10px;font-weight:600}
-.ep{display:flex;gap:14px;padding:7px 0;border-bottom:1px solid var(--line);
-flex-wrap:wrap}
-.ep code{color:var(--teal);flex:none}
-.ep span{color:var(--sub)}
-.ep .paid{color:var(--amber)}
-pre{background:rgba(239,233,226,.05);border:1px solid var(--line);
-border-radius:10px;padding:14px 16px;overflow-x:auto;color:var(--ink);
-font-size:12px;line-height:1.7}
-pre b{color:var(--teal);font-weight:500}
-a{color:var(--vio);text-decoration:none;border-bottom:1px solid rgba(169,138,224,.35)}
-.foot{margin-top:34px;color:var(--sub);font-size:11px;line-height:1.8}
-.mcp code{color:var(--vio)}
-nav.topnav{display:flex;gap:24px;flex-wrap:wrap;margin:0 0 30px;
-padding-bottom:14px;border-bottom:1px solid var(--line);font-size:10px;
-letter-spacing:.18em;text-transform:uppercase;font-weight:600}
-nav.topnav a{color:var(--sub);border-bottom:none}
-nav.topnav a:hover{color:var(--ink)}
-nav.topnav a.on{color:var(--teal)}
-</style></head><body><div class="wrap">
-<div class="brand"><div class="mark">m<i></i></div><h1>m.Score API</h1></div>
-<p class="tag">wash-aware trust scores for the x402 economy —
-<a href="https://merona.io">merona.io</a></p>
+<meta name="description" content="m.Score API — wash-aware trust scores for the x402 economy. Free, no key, no signup.">
+<link rel="icon" type="image/png" href="https://merona.io/favicon.png">
+<title>m.Score API — merona</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;800;900&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<style>
+:root{--bg:#f8faf9;--ink:#0d1b18;--muted:#505f58;--line:rgba(13,27,24,.13);--accent:#0f9f7a;--accent2:#34d399;--accent3:#6554e8;--coral:#b8544a;--card:rgba(255,255,255,.84)}
+*{box-sizing:border-box}
+body{margin:0;font-family:Inter,ui-sans-serif,system-ui,sans-serif;color:var(--ink);-webkit-font-smoothing:antialiased;background:radial-gradient(circle at 76% 6%,rgba(52,211,153,.15),transparent 32%),radial-gradient(circle at 12% 88%,rgba(101,84,232,.10),transparent 30%),var(--bg)}
+a{color:inherit;text-decoration:none}code,.mono,pre{font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Consolas,monospace}
+.wrap{width:min(920px,calc(100% - 40px));margin:0 auto;position:relative;z-index:2}
+.nav{position:sticky;top:0;z-index:20;background:rgba(248,250,249,.9);backdrop-filter:blur(18px);border-bottom:1px solid var(--line)}
+.nav-inner{height:72px;display:flex;align-items:center;justify-content:space-between;gap:16px;width:min(1220px,calc(100% - 40px));margin:0 auto}
+.brand{display:flex;gap:12px;align-items:center;flex:none}
+.mark{flex:none;width:42px;height:42px;border-radius:12px;background:#14161c;color:#fff;display:flex;align-items:center;justify-content:center;line-height:1;font-weight:900;font-size:21px;box-shadow:0 10px 26px rgba(13,27,24,.22)}
+.mark i{font-style:normal;color:#5eead4}
+.brand-row{display:flex;align-items:baseline;gap:10px;white-space:nowrap}
+.brand-row b{font-weight:900;font-size:21px;letter-spacing:-.05em}
+.brand-row span{font-family:"JetBrains Mono",monospace;font-weight:700;font-size:9.5px;letter-spacing:.28em;text-transform:uppercase;color:var(--coral)}
+.links{display:flex;gap:16px;color:var(--muted);font-size:12.5px}
+.links a:hover{color:var(--ink)}.links a.on{color:var(--ink);font-weight:700}
+@media(max-width:820px){.links{display:none}}
+.eyebrow{color:var(--accent);font-weight:900;letter-spacing:.18em;text-transform:uppercase;font-size:11px}
+h1{font-size:clamp(34px,5vw,54px);letter-spacing:-.055em;line-height:.98;margin:12px 0 10px;font-weight:900}
+h1 em{font-style:normal;background:linear-gradient(90deg,var(--accent),var(--accent2),var(--accent3));-webkit-background-clip:text;background-clip:text;color:transparent}
+.lede{color:#3c4c45;font-weight:500;font-size:15px;line-height:1.6;max-width:640px;margin:0 0 6px}
+.lede b{color:var(--ink)}
+h2{display:flex;align-items:baseline;gap:12px;font-family:"JetBrains Mono",monospace;font-size:11px;letter-spacing:.22em;text-transform:uppercase;color:var(--accent);margin:40px 0 12px;font-weight:700}
+h2 span{color:var(--muted);letter-spacing:.08em;text-transform:none;font-weight:400;font-size:10.5px}
+main{padding:46px 0 64px;position:relative}
+.wm{position:fixed;right:-40px;top:120px;font-family:"JetBrains Mono",monospace;font-weight:700;font-size:300px;line-height:1;letter-spacing:-.06em;color:rgba(15,159,122,.055);z-index:0;pointer-events:none;user-select:none}
+.wm2{position:fixed;left:-30px;bottom:-60px;font-family:"JetBrains Mono",monospace;font-weight:700;font-size:240px;line-height:1;letter-spacing:-.06em;color:rgba(101,84,232,.055);z-index:0;pointer-events:none;user-select:none}
+.card{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:6px 20px;box-shadow:0 1px 0 rgba(255,255,255,.9) inset,0 12px 30px rgba(101,84,232,.05)}
+.ep{display:flex;gap:14px;align-items:baseline;padding:12px 0;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.ep:last-child{border-bottom:none}
+.ep code{color:var(--ink);font-weight:700;font-size:13px;flex:none}
+.ep code b{color:var(--accent);font-weight:700}
+.ep span{color:var(--muted);font-size:12.5px;font-weight:500}
+.pill{margin-left:auto;flex:none;font-family:"JetBrains Mono",monospace;font-size:10px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:#0b7c5e;border:1px solid rgba(15,159,122,.35);background:rgba(52,211,153,.12);border-radius:999px;padding:3px 10px}
+.pill.vio{color:#4c3fb8;border-color:rgba(101,84,232,.35);background:rgba(101,84,232,.10)}
+pre{background:linear-gradient(180deg,#eef3f0,#f7faf8);border:1px solid rgba(13,27,24,.08);border-radius:14px;padding:16px 18px;overflow-x:auto;color:var(--ink);font-size:12px;line-height:1.75;box-shadow:inset 0 3px 8px rgba(13,27,24,.08);margin:14px 0}
+pre b{color:#0b7c5e;font-weight:600}
+.howto{margin:14px 0 0;border-left:3px solid var(--accent2);background:rgba(236,252,245,.7);border-radius:0 14px 14px 0;padding:12px 16px 12px 18px}
+.howto h3{margin:0 0 8px;font-family:"JetBrains Mono",monospace;font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:#0b7c5e;font-weight:700}
+.howto ol{margin:0;padding-left:18px}
+.howto li{color:#31423a;font-size:13px;font-weight:500;line-height:1.6;margin:0 0 6px}
+.howto li:last-child{margin-bottom:0}
+.howto code{background:rgba(13,27,24,.06);border-radius:6px;padding:1px 6px;font-size:11.5px;font-weight:600}
+p.note{color:#3c4c45;font-weight:500;font-size:13px;line-height:1.65;margin:12px 0}
+p.note a,.ep a{color:var(--accent);font-weight:700;border-bottom:1px solid rgba(15,159,122,.3)}
+p.note code{font-size:11.5px;background:rgba(13,27,24,.06);border-radius:6px;padding:1px 5px}
+.foot{margin-top:44px;border-top:1px solid var(--line);padding-top:20px;color:var(--muted);font-size:12px;line-height:1.8}
+.foot a{color:var(--accent);font-weight:700}
+</style></head><body>
+<div class="wm">API</div><div class="wm2">MCP</div>
+<header class="nav"><div class="nav-inner">
+  <a class="brand" href="https://merona.io/"><span class="mark">m<i>.</i></span><span class="brand-row"><b>merona</b><span>x402 settlement index</span></span></a>
+  <nav class="links"><a href="https://merona.io/">Home</a><a href="https://merona.io/dashboard">Dashboard</a><a href="https://merona.io/findings">Findings</a><a href="https://merona.io/mismatches">Free check</a><a class="on" href="/">API</a></nav>
+</div></header>
 
-<nav class="topnav" aria-label="site navigation"><a href="https://merona.io/">INDEX</a><a href="https://merona.io/mismatches">FREE CHECK</a><a href="https://merona.io/findings">FINDINGS</a><a class="on" href="/">API</a></nav>
+<main><div class="wrap">
+  <span class="eyebrow">the api &middot; free, no key, no signup</span>
+  <h1>m.Score API<em>.</em></h1>
+  <p class="lede">Wash-aware trust scores for the x402 economy, straight off the settlement record. <b>All of it is free — no key, no signup, no charges.</b> Every endpoint below answers in full without payment.</p>
 
-<h2>Scores $0.005 &#183; delivery evidence $0.01 — via x402, or an API key</h2>
-<div class="ep"><code>GET /v1/trust/{chain}/{address}</code><span>seller trust score (0&#8211;100, A&#8211;F)</span><span class="paid">paid</span></div>
-<div class="ep"><code>GET /v1/agent/{chain}/{address}</code><span>payer/agent score — UNKNOWN if unseen</span><span class="paid">paid</span></div>
-<div class="ep"><code>GET /v1/endpoint?origin=URL</code><span>endpoint reliability grade</span><span class="paid">paid</span></div>
-<div class="ep"><code>GET /v1/delivery/{chain}/{address}</code><span>per-seller delivery evidence — latest state + full paid-probe history</span><span class="paid">$0.01</span></div>
-<div class="ep"><code>GET /v1/health</code><span>liveness</span></div>
+  <h2>Endpoints <span>every score carries its snapshot hash</span></h2>
+  <div class="card">
+    <div class="ep"><code><b>GET</b> /v1/trust/{chain}/{address}</code><span>seller trust score (0&#8211;100, A&#8211;F)</span><span class="pill">free</span></div>
+    <div class="ep"><code><b>GET</b> /v1/agent/{chain}/{address}</code><span>payer/agent score — UNKNOWN if unseen</span><span class="pill">free</span></div>
+    <div class="ep"><code><b>GET</b> /v1/endpoint?origin=URL</code><span>endpoint reliability grade</span><span class="pill">free</span></div>
+    <div class="ep"><code><b>GET</b> /v1/delivery/{chain}/{address}</code><span>per-seller delivery evidence — latest state + full paid-probe history</span><span class="pill">free</span></div>
+    <div class="ep"><code><b>GET</b> /v1/health</code><span>liveness</span><span class="pill">free</span></div>
+  </div>
+  <pre>curl https://api.merona.io/v1/trust/base/0xSELLER
+<b># -&gt; 200 + the score, straight away. no key, no payment, ever.</b></pre>
+  <div class="howto"><h3>How to use it</h3><ol>
+    <li>Take the wallet you're about to pay (or any wallet you're curious about) and swap it into the curl above — <code>base</code>, <code>polygon</code>, or <code>solana</code> for the chain.</li>
+    <li>Read the grade and the <code>as_of</code> date. A score is a dated opinion, not a permanent fact — it expires.</li>
+    <li>Nothing back? That's <code>score: null</code> with a <code>null_reason</code>, never a made-up number. No history means no guess.</li>
+  </ol></div>
 
-<h2>Pay per call — no key, no signup</h2>
-<pre>curl https://api.merona.io/v1/trust/base/0xSELLER
-<b># -&gt; 402 + payment instructions (x402 exact scheme, Base USDC)</b>
-<b># retry with X-PAYMENT; receipt returned in X-PAYMENT-RESPONSE</b></pre>
-
-<h2 id="evaluate">Agent gate — free · x402 trust-provider</h2>
-<div class="ep"><code>POST /v1/trust/evaluate</code><span>PASS / FAIL / UNCERTAIN
-before an agent pays — x402-trust-query-v0.1 in, x402-trust-evaluation-v0.1
-out, <code>direction: seller</code></span></div>
-<pre>curl -sX POST https://api.merona.io/v1/trust/evaluate \\
+  <h2 id="evaluate">Agent gate <span>free &middot; x402 trust-provider</span></h2>
+  <div class="card">
+    <div class="ep"><code><b>POST</b> /v1/trust/evaluate</code><span>PASS / FAIL / UNCERTAIN before an agent pays — x402-trust-query-v0.1 in, x402-trust-evaluation-v0.1 out, <code>direction: seller</code></span><span class="pill">free</span></div>
+  </div>
+  <pre>curl -sX POST https://api.merona.io/v1/trust/evaluate \\
   -H 'content-type: application/json' \\
   -d '{"schema":"x402-trust-query-v0.1","direction":"seller",
        "subject":{"wallet":"0xSELLER","chain":"base"}}'
@@ -1949,69 +2063,88 @@ out, <code>direction: seller</code></span></div>
 <b># issued_at/expires_at (= issued_at + ttl) bound how long the decision is fresh</b>
 <b># responses are SIGNED: Ed25519 over the JCS (RFC 8785) canonical bytes —</b>
 <b># strip `envelope`, canonicalise, verify against /.well-known/jwks.json</b></pre>
-<p class="tag">Implements the trust-provider extension proposed in
-<a href="https://github.com/x402-foundation/x402/issues/2299">x402#2299</a> —
-the seller direction: trust scores cover base · polygon · solana; merona
-actually pays sellers and records whether they deliver — that paid-probe
-evidence is base-only today (payprobe pays plain EIP-3009 USDC on Base;
-polygon/solana probes don't exist yet — see <code>probe_coverage</code> on
-<code>GET /v1/delivery</code>). Provider descriptor:
-<a href="/.well-known/x402-trust-provider">/.well-known/x402-trust-provider</a>
-· field-level schema: <a href="/v1/spec">/v1/spec</a>
-· signing key: <a href="/.well-known/jwks.json">/.well-known/jwks.json</a>.</p>
-<p class="tag">Wondering if a hit in your logs is really us? Every outbound
-UA we send is listed at
-<a href="/.well-known/merona-crawlers.json">/.well-known/merona-crawlers.json</a>
-(x402#2300) — and delivery evidence (curated <code>first_party_probe</code>
-basis entries, <code>GET /v1/delivery</code>) carries its own
-<code>discovery_basis</code>: the content-addressed catalog snapshot the
-paid sweep drew its targets from, so absence from a sweep is never
-confused with a refusal. It carries two dates on purpose —
-<code>snapshot_date</code> (when the snapshot file was last written) and
-<code>catalog_max_last_updated</code> (the newest listing date actually in
-the data) — because a re-run that silently replays a stale cache produces a
-fresh file with old data, and the divergence between those two dates is
-exactly how you'd catch that.</p>
-<p class="tag">Verify it yourself — zero-dependency, no auth:
-<a href="https://github.com/jywy78kgrf-create/merona/blob/main/conformance/check.py">conformance/check.py</a>
-runs 146 shape + signature checks against this live API, and
-<a href="https://github.com/jywy78kgrf-create/merona/blob/main/conformance/verify_evidence.py">conformance/verify_evidence.py</a>
-walks any evaluation back to primary data: anchors record → sha256
-membership → combined-hash recomputation → the EAS attestation on Base.
-A FAIL that cites our evidence can be audited without trusting us.</p>
+  <div class="howto"><h3>Wire it into your agent's pay loop</h3><ol>
+    <li>Right before your agent pays a 402, POST the seller's wallet + chain to <code>/v1/trust/evaluate</code>.</li>
+    <li>Branch on the verdict: <code>PASS</code> pay, <code>FAIL</code> don't (the evidence is attached — read it), <code>UNCERTAIN</code> means no history, so apply your own budget cap.</li>
+    <li>Cache the response until <code>expires_at</code>, then ask again. Don't act on an expired verdict.</li>
+    <li>Paranoid (good): verify the Ed25519 signature against <a href="/.well-known/jwks.json">jwks.json</a> so nobody can forge a PASS in transit.</li>
+  </ol></div>
+  <p class="note">Implements the trust-provider extension proposed in
+  <a href="https://github.com/x402-foundation/x402/issues/2299">x402#2299</a> —
+  the seller direction: trust scores cover base &middot; polygon &middot; solana; merona
+  actually pays sellers and records whether they deliver — that paid-probe
+  evidence is base-only today (payprobe pays plain EIP-3009 USDC on Base;
+  polygon/solana probes don't exist yet — see <code>probe_coverage</code> on
+  <code>GET /v1/delivery</code>). Provider descriptor:
+  <a href="/.well-known/x402-trust-provider">/.well-known/x402-trust-provider</a>
+  &middot; field-level schema: <a href="/v1/spec">/v1/spec</a>
+  &middot; signing key: <a href="/.well-known/jwks.json">/.well-known/jwks.json</a>.</p>
+  <p class="note">Wondering if a hit in your logs is really us? Every outbound
+  UA we send is listed at
+  <a href="/.well-known/merona-crawlers.json">/.well-known/merona-crawlers.json</a>
+  (x402#2300) — and delivery evidence (curated <code>first_party_probe</code>
+  basis entries, <code>GET /v1/delivery</code>) carries its own
+  <code>discovery_basis</code>: the content-addressed catalog snapshot the
+  paid sweep drew its targets from, so absence from a sweep is never
+  confused with a refusal. It carries two dates on purpose —
+  <code>snapshot_date</code> (when the snapshot file was last written) and
+  <code>catalog_max_last_updated</code> (the newest listing date actually in
+  the data) — because a re-run that silently replays a stale cache produces a
+  fresh file with old data, and the divergence between those two dates is
+  exactly how you'd catch that.</p>
+  <p class="note">Verify it yourself — zero-dependency, no auth:
+  <a href="https://github.com/jywy78kgrf-create/merona/blob/main/conformance/check.py">conformance/check.py</a>
+  runs 146 shape + signature checks against this live API, and
+  <a href="https://github.com/jywy78kgrf-create/merona/blob/main/conformance/verify_evidence.py">conformance/verify_evidence.py</a>
+  walks any evaluation back to primary data: anchors record &rarr; sha256
+  membership &rarr; combined-hash recomputation &rarr; the EAS attestation on Base.
+  A FAIL that cites our evidence can be audited without trusting us.</p>
 
-<h2 id="pro">Pro — bulk + history · $300/mo</h2>
-<div class="ep"><code>GET /v1/pro/scores?chain=</code><span>every seller's latest score for a chain, bulk</span></div>
-<div class="ep"><code>GET /v1/pro/scores/history?chain=&amp;address=&amp;limit=</code><span>full score time series for one seller</span></div>
-<div class="ep"><code>GET /v1/pro/delivery?chain=</code><span>delivery-state map (paid-probe evidence) for a chain, bulk</span></div>
-<pre>curl -H 'X-API-Key: YOUR_PRO_KEY' \\
-  https://api.merona.io/v1/pro/scores?chain=base
-<b># 600 rpm (10&#215;) · X-API-Key header · email SLA</b></pre>
-<p class="tag">$300/mo · $3,000/yr — manually onboarded, mail
-<a href="mailto:hello@merona.io">hello@merona.io</a> — USDC or invoice.
-All per-call pricing and the free feeds above are unchanged.</p>
+  <h2 id="mcp">MCP <span>wire it into your agent, no code</span></h2>
+  <div class="card">
+    <div class="ep"><code><b>POST</b> /mcp</code><span>streamable HTTP &middot; manifest at <a href="/mcp.json">/mcp.json</a></span><span class="pill vio">free</span></div>
+    <div class="ep"><code>tools</code><span>payto_check &middot; mismatch_feed &middot; clean_stats &middot; trust_score — all free</span><span class="pill vio">free</span></div>
+    <div class="ep"><code>registry</code><span>listed on <a href="https://smithery.ai/servers/michaelfitz/merona">Smithery</a> and the official MCP registry (io.merona/settlement-index)</span><span class="pill vio">free</span></div>
+  </div>
+  <div class="howto"><h3>Hook it up</h3><ol>
+    <li><b>Claude:</b> Settings &rarr; Connectors &rarr; Add custom connector &rarr; paste <code>https://api.merona.io/mcp</code>. No key, no signup — all four tools work on the first call.</li>
+    <li><b>Cursor / Cline / Continue:</b> add the same URL to your MCP config as a streamable-HTTP server.</li>
+    <li>Then just ask: <em>"check this seller's payTo before I pay"</em> — the agent picks the right tool itself.</li>
+  </ol></div>
 
-<h2 class="mcp">MCP — wire it into your agent</h2>
-<div class="ep mcp"><code>POST /mcp</code><span>streamable HTTP · manifest at <a href="/mcp.json">/mcp.json</a></span></div>
-<div class="ep mcp"><code>tools</code><span>payto_check · mismatch_feed · clean_stats · trust_score — all free</span></div>
-<div class="ep mcp"><code>registry</code><span>listed on <a href="https://smithery.ai/servers/michaelfitz/merona">Smithery</a> and the official MCP registry (io.merona/settlement-index)</span></div>
-<div class="ep mcp"><code>claude</code><span>Settings &rarr; Connectors &rarr; Add custom connector &rarr;
-paste <code>https://api.merona.io/mcp</code> — no key, no signup; the three
-free tools work on the first call</span></div>
-<div class="ep mcp"><code>cursor / cline / continue</code><span>add to your MCP
-config as a streamable-HTTP server with the same URL</span></div>
+  <h2>Free, no key <span>the website's own feeds</span></h2>
+  <div class="card">
+    <div class="ep"><code>merona.io/check?q=</code><span>one-shot payTo-integrity check (wallet or url)</span><span class="pill">free</span></div>
+    <div class="ep"><code>merona.io/mismatches.json</code><span>bulk feed &middot; <a href="https://merona.io/mismatches">human view</a></span><span class="pill">free</span></div>
+  </div>
 
-<h2>Free, no key</h2>
-<div class="ep"><code>merona.io/check?q=</code><span>one-shot payTo-integrity check (wallet or url)</span></div>
-<div class="ep"><code>merona.io/mismatches.json</code><span>bulk feed · <a href="https://merona.io/mismatches">human view</a></span></div>
-
-<p class="foot">Every score carries the snapshot sha256 + public anchor so it
-can be independently re-derived. Snapshot hashes are attested nightly on Base
-by merona's attester
-<a href="https://base.easscan.org/address/0x644678AD37833C0d52f0170f1F73A5e62Bc3e6d5">0x6446&#8230;e6d5</a>
-— only attestations from that address are merona's. Agents: this same URL
-returns JSON unless the request asks for text/html.</p>
-</div></body></html>"""
+  <p class="foot">Every score carries the snapshot sha256 + public anchor so it
+  can be independently re-derived. Snapshot hashes are attested nightly on Base
+  by merona's attester
+  <a href="https://base.easscan.org/address/0x644678AD37833C0d52f0170f1F73A5e62Bc3e6d5">0x6446&#8230;e6d5</a>
+  — only attestations from that address are merona's. Agents: this same URL
+  returns JSON unless the request asks for text/html. &middot;
+  <a href="https://merona.io/terms">terms</a> &middot;
+  <a href="https://merona.io/privacy">privacy</a></p>
+</div></main>
+<script>
+/* nav: drop the links to the merona / x402-index baseline — measured, not guessed */
+(function(){
+function alignNav(){
+  var wb=document.querySelector('.brand-row b'),links=document.querySelector('.links');
+  if(!wb||!links)return;
+  var la=links.querySelector('a');if(!la)return;
+  links.style.transform='none';
+  if(getComputedStyle(links).display==='none')return;
+  var d=(wb.getBoundingClientRect().bottom-1)-(la.getBoundingClientRect().bottom-1.5);
+  var dd=Math.max(-18,Math.min(18,d));
+  links.style.transform='translateY('+dd+'px)';
+}
+alignNav();addEventListener('resize',alignNav);
+if(document.fonts&&document.fonts.ready)document.fonts.ready.then(alignNav);
+})();
+</script>
+</body></html>"""
 
 
 def _pay_params(path: str) -> tuple[float | None, str]:
@@ -2040,10 +2173,38 @@ def _mcp_log_name(raw: str) -> str:
     return _LOG_NAME_UNSAFE.sub("_", raw).strip()
 
 
-def _meter(ident: str, path: str, status: int) -> None:
-    line = json.dumps({"ts": datetime.now(timezone.utc).isoformat(),
-                       "id": ident[:64], "path": path[:MAX_PATH_LOG],
-                       "status": status})
+# Salt for pseudonymizing client IPs before they touch disk. From env for
+# cross-restart-stable hashes (still non-reversible without the salt); absent, a
+# fresh per-process random salt — max privacy, IPs can't be correlated across
+# restarts. Raw IPs are used ONLY in-memory for rate limiting, NEVER persisted.
+_IP_HASH_SALT = (os.environ.get("USAGE_IP_HASH_SALT", "").encode()
+                 or os.urandom(16))
+
+
+def _pseudonymize_ident(ident: str) -> str:
+    """Replace a raw client IP in an 'ip:<addr>' identity with a keyed hash so
+    the persisted usage log carries no raw IP (personal data under GDPR/CCPA).
+    key:/x402:/other idents pass through unchanged. A bare sha256(ip) would be
+    reversible over IPv4's small (~4B) space, so this uses HMAC-SHA256 with a
+    per-deploy/per-process secret salt — the abuse/rate signal survives, the
+    raw address does not."""
+    if ident.startswith("ip:"):
+        digest = hmac.new(_IP_HASH_SALT, ident[3:].encode(),
+                          "sha256").hexdigest()[:16]
+        return "ip:" + digest
+    return ident
+
+
+def _meter(ident: str, path: str, status: int, src: str | None = None) -> None:
+    rec = {"ts": datetime.now(timezone.utc).isoformat(),
+           "id": _pseudonymize_ident(ident)[:64],
+           "path": path[:MAX_PATH_LOG],
+           "status": status}
+    if src:
+        # Optional caller-source tag (e.g. "sdk" for merona-guard traffic).
+        # Additive: consumers that only read ts/id/path/status ignore it.
+        rec["src"] = src[:16]
+    line = json.dumps(rec)
     try:
         with _usage_lock:
             if (USAGE_PATH.exists()
@@ -2053,6 +2214,123 @@ def _meter(ident: str, path: str, status: int) -> None:
                 f.write(line + "\n")
     except Exception:
         pass
+    # Durable, privacy-clean all-time tally (counts only — the log itself is
+    # short-lived, so this is what survives rotation/purge). Fully isolated:
+    # a counter failure must never affect metering or the request.
+    try:
+        route = usage_live._route_of(path)
+        if route:
+            usage_counter.bump(route, status == 200, src == "sdk")
+    except Exception:
+        pass
+
+
+def _openapi_doc() -> dict:
+    """OpenAPI 3.1 discovery document (GET /openapi.json) — the canonical
+    machine-readable contract x402 discovery crawlers (x402scan, the CDP
+    Bazaar, agent directories) read to find and price merona's resources.
+
+    Built live so it always reflects THIS deployment's real paid/free state:
+    the delivery lane carries the `x-payment-info` extension (the exact shape
+    three listed x402scan services use — price in USD dollars +
+    `protocols:[{x402:{}}]`) only when it is actually a discoverable-paid lane
+    here; otherwise it, like every free lane, carries `security: []` so a
+    crawler doesn't probe it for a paywall that isn't there."""
+    delivery_paid = (x402pay.enabled()
+                     and "/v1/delivery/base/0x".startswith(DISCOVERABLE_PAID))
+    delivery_op = {
+        "operationId": "getDeliveryEvidence",
+        "summary": "Per-seller on-chain delivery evidence",
+        "description": "Genuine-payer delivery evidence for a seller wallet: "
+                       "latest state + full first-party paid-probe history "
+                       "with settlement txs — did paying this wallet return "
+                       "content (delivered) or charge and serve nothing "
+                       "(charged_unserved).",
+        "parameters": [
+            {"name": "chain", "in": "path", "required": True,
+             "schema": {"type": "string", "enum": ["base", "polygon",
+                                                    "solana"]}},
+            {"name": "address", "in": "path", "required": True,
+             "description": "seller payTo address (hex 0x… or base58)",
+             "schema": {"type": "string"}},
+        ],
+        "x-keywords": ["x402", "trust", "settlement", "delivery",
+                       "wash trading", "seller reputation", "payTo",
+                       "on-chain evidence"],
+        "x-use-cases": [
+            "Verify a seller actually delivers before an agent pays it",
+            "Catch an x402 endpoint that charges and serves nothing",
+            "Audit a payTo's on-chain settlement + delivery record",
+        ],
+        "responses": {
+            "200": {"description": "delivery evidence (JSON)"},
+            "402": {"description": "payment required — x402 v2 "
+                                   "PAYMENT-REQUIRED header + body"},
+        },
+    }
+    if delivery_paid:
+        delivery_op["x-payment-info"] = {
+            "payTo": x402pay.PAYTO,
+            "price": {"mode": "fixed", "currency": "USD",
+                      "amount": f"{DELIVERY_PRICE_USD:g}"},
+            "protocols": [{"x402": {}}],
+        }
+    else:
+        delivery_op["security"] = []          # free here — don't probe it
+
+    free_get = lambda summary, desc, params=None: {   # noqa: E731
+        "summary": summary, "description": desc, "security": [],
+        **({"parameters": params} if params else {}),
+        "responses": {"200": {"description": "JSON"}},
+    }
+    chain_addr = [
+        {"name": "chain", "in": "path", "required": True,
+         "schema": {"type": "string", "enum": ["base", "polygon", "solana"]}},
+        {"name": "address", "in": "path", "required": True,
+         "schema": {"type": "string"}},
+    ]
+    return {
+        "openapi": "3.1.0",
+        "info": {
+            "title": "merona — x402 settlement & trust index",
+            "version": "1.0.0",
+            "description": "Free wash-aware trust tooling for agents: check a "
+                           "seller before you pay it. Trust scores, "
+                           "payTo-integrity, and on-chain delivery evidence. "
+                           "Reads are free (no key, no signup); the "
+                           "delivery-evidence lane also offers an optional "
+                           "x402 receipt.",
+        },
+        "servers": [{"url": PUBLIC_BASE}],
+        "x-service-info": {
+            "provider": "merona",
+            "descriptor": PUBLIC_BASE + "/.well-known/x402-trust-provider",
+            "pricing": "free — no key, no signup; optional x402 receipts",
+        },
+        "paths": {
+            "/v1/delivery/{chain}/{address}": {"get": delivery_op},
+            "/v1/trust/{chain}/{address}": {"get": free_get(
+                "Seller trust score (free)",
+                "Wash-aware seller trust score (0-100, A-F).", chain_addr)},
+            "/v1/trust/evaluate": {"post": {
+                "summary": "Trust-provider gate decision (free)",
+                "description": "x402 trust-provider PASS/FAIL/UNCERTAIN gate "
+                               "(x402-trust-query-v0.1 -> "
+                               "x402-trust-evaluation-v0.1). Free.",
+                "security": [],
+                "responses": {"200": {"description":
+                                      "x402-trust-evaluation-v0.1"}}}},
+            "/v1/agent/{chain}/{address}": {"get": free_get(
+                "Payer/agent trust score (free)",
+                "Payer-side score; UNKNOWN for an unseen wallet rather than a "
+                "fabricated number.", chain_addr)},
+            "/v1/endpoint": {"get": free_get(
+                "Endpoint reliability grade (free)",
+                "Reliability grade for an x402 endpoint origin.",
+                [{"name": "origin", "in": "query", "required": True,
+                  "schema": {"type": "string"}}])},
+        },
+    }
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2060,6 +2338,7 @@ class Handler(BaseHTTPRequestHandler):
     sys_version = ""                              # don't advertise the Python version
     protocol_version = "HTTP/1.1"                 # keep-alive under load
     timeout = 30          # slowloris backstop: a stalled peer frees its thread
+    # (L1) POST bodies must arrive within this many seconds of the headers.
 
     def _send(self, code: int, obj: dict, extra: dict | None = None,
               cache: str = "public, max-age=300") -> None:
@@ -2076,6 +2355,19 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":            # HEAD: headers only
             self.wfile.write(body)
 
+    def _send_raw(self, code: int, body: bytes, ctype: str,
+                  cache: str = "no-store") -> None:
+        """Send a pre-encoded body verbatim (HTML pages, prebuilt JSON) —
+        used by the private /usage views, which aren't JSON-object responses."""
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", cache)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
     def _client_ip(self) -> str:
         peer = self.client_address[0]
         # Only honor forwarded-client headers from the trusted local proxy;
@@ -2083,18 +2375,7 @@ class Handler(BaseHTTPRequestHandler):
         # (audit LB-6). Values are length-capped: they become bucket keys and
         # usage-log fields, and must never be attacker-sized.
         if TRUST_PROXY and peer in ("127.0.0.1", "::1"):
-            if EDGE_CF:
-                # Behind Cloudflare the XFF chain is NOT trustworthy (leftmost
-                # entry is client-supplied); CF-Connecting-IP is (origin is
-                # firewalled to CF ranges — deploy/CLOUDFLARE.md).
-                cf = self.headers.get("CF-Connecting-IP")
-                if cf:
-                    return cf.strip()[:45]
-            xff = self.headers.get("X-Forwarded-For")
-            if xff:
-                # Caddy APPENDS the real peer as the LAST xff entry; earlier entries
-                # are client-supplied and spoofable. Trust the rightmost hop.
-                return xff.split(",")[-1].strip()[:45]
+            return _forwarded_client(self.headers, peer)
         return peer
 
     def _identity(self) -> tuple[str, bool, bool]:
@@ -2110,6 +2391,22 @@ class Handler(BaseHTTPRequestHandler):
                 return f"key:{name}", True, _is_pro(name)
             return f"ip:{self._client_ip()}", False, False
         return f"ip:{self._client_ip()}", True, False
+
+    def _x_payment(self):
+        """The retry payment header, either dialect: PAYMENT-SIGNATURE is the
+        x402 v2 name, X-PAYMENT the legacy v1 one. Prefer v2, fall back to v1
+        — a client on either is honoured. Returns None when neither is set."""
+        return (self.headers.get("PAYMENT-SIGNATURE")
+                or self.headers.get("X-PAYMENT"))
+
+    def _challenge_headers(self, resource: str, desc: str, price_usd) -> dict:
+        """Extra headers for a 402: the x402 v2 PAYMENT-REQUIRED base64 offer.
+        Empty when x402pay emits v1 (X402_VERSION=1), leaving a pure-v1
+        challenge."""
+        if x402pay.PROTOCOL_VERSION >= 2:
+            return {"PAYMENT-REQUIRED": x402pay.payment_required_header(
+                resource, desc, price_usd=price_usd)}
+        return {}
 
     def do_GET(self):        # noqa: N802
         path = urlparse(self.path).path.rstrip("/") or "/"
@@ -2197,8 +2494,44 @@ class Handler(BaseHTTPRequestHandler):
             if self.command != "HEAD":
                 self.wfile.write(body)
             return
+        if path in ("/usage", "/usage.json"):
+            # The operator's PRIVATE live-usage view. Token is a bearer secret
+            # (MERONA_USAGE_TOKEN on the box), passed as ?token= and stripped
+            # from the access log by the Caddyfile. A missing/wrong token — or
+            # no token configured at all — is answered with a plain 404, so the
+            # route is indistinguishable from any unknown path and its existence
+            # never leaks. Constant-time compare avoids a timing oracle.
+            tok = (parse_qs(urlparse(self.path).query).get("token") or [""])[0]
+            if not (USAGE_VIEW_TOKEN and hmac.compare_digest(
+                    tok, USAGE_VIEW_TOKEN)):
+                return self._send_raw(404, b"not found", "text/plain")
+            if path == "/usage.json":
+                try:
+                    import usage_live
+                    payload = json.dumps(usage_live.summarize(USAGE_PATH))
+                except Exception as e:
+                    print(f"[trust-api] usage summary error: {e}",
+                          file=sys.stderr)
+                    return self._send_raw(
+                        503, b'{"error":"usage unavailable"}',
+                        "application/json")
+                return self._send_raw(200, payload.encode(),
+                                      "application/json")
+            try:
+                import usage_page
+                body = usage_page.render(tok).encode()
+            except Exception as e:
+                print(f"[trust-api] usage page error: {e}", file=sys.stderr)
+                return self._send_raw(503, b"usage unavailable", "text/plain")
+            return self._send_raw(200, body, "text/html; charset=utf-8")
         if path == "/mcp.json":
             return self._send(200, MCP_MANIFEST)
+        if path in ("/v1/agent-card.json", "/v1/agent.json",
+                    "/.well-known/agent.json", "/.well-known/agent-card.json"):
+            # Public, free agent card — the discovery manifest agents fetch
+            # first. Must never sit behind the paid lane's 401 (it did until
+            # 2026-08-16). Served identically at every path agents probe.
+            return self._send(200, AGENT_CARD)
         if path == "/.well-known/glama.json":
             # Directory ownership proof: Glama treats control of this path as
             # proof that whoever holds GLAMA_MAINTAINER_EMAIL runs the server.
@@ -2231,6 +2564,11 @@ class Handler(BaseHTTPRequestHandler):
             # x402-trust-evaluation-v0.1 (response) — hand-written, not
             # derived, so it documents what merona actually returns.
             return self._send(200, TRUST_API_SPEC)
+        if path == "/openapi.json":
+            # OpenAPI 3.1 discovery document — the canonical machine-readable
+            # contract x402 crawlers (x402scan, the Bazaar, agent directories)
+            # read to discover + price merona's resources. Public, cached.
+            return self._send(200, _openapi_doc())
         if path.startswith("/v1/pro/"):
             # Read-only bulk tier, gated on a pro key — never x402 (this
             # prefix is deliberately outside the payable-prefix tuple below)
@@ -2255,7 +2593,15 @@ class Handler(BaseHTTPRequestHandler):
             # opts into the unchanged verify+settle+receipt flow below, and
             # the anonymous rate limit applied at the top of do_GET still
             # bounds this lane.
-            if FREE_MODE and payable and not self.headers.get("X-PAYMENT"):
+            # A discoverable-paid prefix (X402_DISCOVERABLE_PAID) is carved OUT
+            # of the free serve so it falls through to the 402 challenge below,
+            # making it visible to x402 resource crawlers — but only when
+            # x402pay is enabled, else there's nothing to charge and we keep
+            # serving it free rather than dropping to the 401 lane.
+            discoverable_paid = (path.startswith(DISCOVERABLE_PAID)
+                                 and x402pay.enabled())
+            if (FREE_MODE and payable and not discoverable_paid
+                    and not self._x_payment()):
                 code, obj = self._route(path)
                 if code == 200 and isinstance(obj, dict):
                     obj["pricing"] = _free_pricing_note()
@@ -2266,11 +2612,12 @@ class Handler(BaseHTTPRequestHandler):
             if x402pay.enabled() and payable:
                 resource = PUBLIC_BASE + path
                 price_usd, desc = _pay_params(path)
-                pay = self.headers.get("X-PAYMENT")
+                pay = self._x_payment()
+                challenge = self._challenge_headers(resource, desc, price_usd)
                 if not pay:
                     self._send(402, x402pay.payment_required(
                                    resource, desc, price_usd=price_usd),
-                               cache="no-store")
+                               challenge, cache="no-store")
                     return _meter(ident, path, 402)
                 # answer FIRST, settle ONLY on success — never charge for a
                 # 404/503
@@ -2278,15 +2625,30 @@ class Handler(BaseHTTPRequestHandler):
                 if code != 200:
                     self._send(code, obj, cache="no-store")
                     return _meter(ident, path, code)
-                ok2, receipt, payer, err = x402pay.settle(
-                    pay, resource, desc, price_usd=price_usd)
+                # M2: settle used to run OUTSIDE _route's try — any bug in
+                # the payment layer killed the handler thread, and if it
+                # landed after the facilitator settled, the payer was
+                # charged and got a dropped connection with no receipt.
+                try:
+                    ok2, receipt, payer, err = x402pay.settle(
+                        pay, resource, desc, price_usd=price_usd)
+                except Exception as e:
+                    print(f"[trust-api] settle error: {type(e).__name__}: "
+                          f"{str(e)[:160]}", flush=True)
+                    ok2, receipt, payer = False, None, None
+                    err = ("payment layer error — settlement outcome "
+                           "unknown; check on-chain before paying again")
                 if not ok2:
                     body = x402pay.payment_required(
                         resource, desc, price_usd=price_usd)
                     body["error"] = err
-                    self._send(402, body, cache="no-store")
+                    self._send(402, body, challenge, cache="no-store")
                     return _meter(ident, path, 402)
-                self._send(200, obj, {"X-PAYMENT-RESPONSE": receipt},
+                # Receipt in both dialects: PAYMENT-RESPONSE (v2) +
+                # X-PAYMENT-RESPONSE (v1), so a client on either reads it.
+                self._send(200, obj,
+                           {"PAYMENT-RESPONSE": receipt,
+                            "X-PAYMENT-RESPONSE": receipt},
                            cache="no-store")
                 return _meter(f"x402:{payer or 'paid'}", path, 200)
             self._send(401, {"error": "invalid or missing API key",
@@ -2371,6 +2733,11 @@ class Handler(BaseHTTPRequestHandler):
             # in do_GET's payable-prefix branch below — this POST route never
             # consults it and answers unconditionally once past rate limiting.
             ident, _ok, _is_pro = self._identity()
+            # merona-guard SDK sends a distinct User-Agent; tag its calls so
+            # the private usage page can break out SDK traffic (this endpoint
+            # also serves non-SDK trust-provider integrations).
+            src = ("sdk" if (self.headers.get("User-Agent") or "")
+                   .startswith("merona-guard") else None)
             wait = BUCKETS.take(ident)
             if wait > 0:
                 return self._send(429, {"error": "rate limited"},
@@ -2383,9 +2750,9 @@ class Handler(BaseHTTPRequestHandler):
             if n > TRUST_EVALUATE_MAX_BODY:
                 self._send(413, {"error": "body too large, max 16384 bytes"},
                           cache="no-store")
-                return _meter(ident, path, 413)
+                return _meter(ident, path, 413, src)
             try:
-                raw = self.rfile.read(n) if n > 0 else b""
+                raw = self._read_body(n) if n > 0 else b""
             except Exception:
                 raw = b""
             try:
@@ -2398,7 +2765,7 @@ class Handler(BaseHTTPRequestHandler):
                       f"{type(e).__name__}: {e}", file=sys.stderr, flush=True)
                 code, obj = 500, {"error": "backend unavailable"}
             self._send(code, obj, cache="no-store")
-            return _meter(ident, path, code)
+            return _meter(ident, path, code, src)
         if path == "/outreach/approve":
             # Records "operator approved the current batch" — nothing more.
             # No credentials here; a privileged poller on the box does the
@@ -2410,7 +2777,7 @@ class Handler(BaseHTTPRequestHandler):
                                   cache="no-store")
             try:
                 n = int(self.headers.get("Content-Length") or 0)
-                token = parse_qs(self.rfile.read(min(n, 4096)).decode(
+                token = parse_qs(self._read_body(min(n, 4096)).decode(
                     "utf-8", "replace")).get("token", [""])[0]
             except Exception:
                 token = ""
@@ -2424,6 +2791,15 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if path != "/mcp":
+            # Meter unknown POST paths so a client hitting a route we don't
+            # serve is VISIBLE in usage, not silent. The 2026-08-24 lesson:
+            # Cleared-Mesh hammered POST /v1/trust/evaluate before that route
+            # was deployed and got bare 501s we never saw. Current code answers
+            # a clean 404 here; metering it is what turns "an integrator is
+            # calling something we haven't shipped" from invisible into a
+            # signal (path is sanitized to a bounded prefix — attacker-
+            # controlled — same discipline as the /mcp method logging below).
+            _meter(self._identity()[0], f"POST?{path[:MAX_PATH_LOG]}", 404)
             return self._send(404, {"error": "not found", "index": "/"},
                               cache="no-store")
         ident, _ok, _is_pro = self._identity()
@@ -2440,7 +2816,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(413, {"error": "body required, max 64KB"},
                               cache="no-store")
         try:
-            msg = json.loads(self.rfile.read(n))
+            msg = json.loads(self._read_body(n))
             assert isinstance(msg, dict)
         except Exception:
             return self._send(400, {"jsonrpc": "2.0", "id": None,
@@ -2479,8 +2855,8 @@ class Handler(BaseHTTPRequestHandler):
                       "capabilities": {"tools": {}},
                       "instructions": MCP_INSTRUCTIONS,
                       "serverInfo": {"name": "merona-mcp",
-                                    "title": "merona — x402 settlement "
-                                             "index",
+                                    "title": "merona — trust tooling for "
+                                             "agents (x402 settlement index)",
                                     "version": "1.2"}}
         elif method == "tools/list":
             _meter(ident, "/mcp:tools/list", 200)
@@ -2538,7 +2914,28 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {"jsonrpc": "2.0", "id": mid, "result": result},
                    cache="no-store")
 
-    do_HEAD = do_GET          # uptime monitors probe with HEAD
+    def do_HEAD(self):       # noqa: N802
+        # Uptime monitors probe with HEAD. A HEAD must never SETTLE a payment
+        # (L2): strip both payment-header dialects so the request takes the
+        # unpaid branch (a 402 challenge at most), then serve like GET.
+        for h in ("PAYMENT-SIGNATURE", "X-PAYMENT"):
+            if h in self.headers:
+                del self.headers[h]
+        return self.do_GET()
+
+    def _read_body(self, n: int) -> bytes:
+        # L1: a Content-Length larger than the bytes actually sent used to
+        # park a worker for the full 30s socket timeout. Body reads get a
+        # short timeout of their own; the outbound settle call is unaffected.
+        prev = self.connection.gettimeout()
+        try:
+            self.connection.settimeout(BODY_READ_TIMEOUT_S)
+            return self.rfile.read(n)
+        finally:
+            try:
+                self.connection.settimeout(prev)
+            except Exception:
+                pass
 
     def log_message(self, fmt, *args):   # quiet; metering covers it
         pass
@@ -2550,8 +2947,10 @@ MCP_PROTOCOL = "2025-06-18"
 # Injected into model context by clients that honor `instructions`
 # (spec 2025-06-18). Factual only — no pitch, the tools speak for themselves.
 MCP_INSTRUCTIONS = (
-    "merona is an independent x402 settlement index — it does not run "
-    "payment rails and holds no seller relationships.\n"
+    "Trust tooling for agents, free — check before you pay. merona is an "
+    "independent x402 settlement index (it does not run payment rails and "
+    "holds no seller relationships), so an agent can verify a seller wallet "
+    "before it sends funds.\n"
     "All four tools are free — no API key, payment, or signup required: "
     "payto_check checks one wallet or endpoint's payout integrity before "
     "you pay it; "
@@ -2733,11 +3132,16 @@ MCP_TOOLS = [
 ]
 MCP_MANIFEST = {
     "name": "merona-mcp",
-    "description": "merona — the x402 settlement index. See what actually "
-                   "settles: wash-adjusted volume per chain after funded "
-                   "loops are removed, plus payTo payout-integrity checks. "
-                   "Three tools free with no key and no signup; m.Score "
-                   "seller grades paid via x402 or API key.",
+    # 2026-08-16: was "Three tools free ... m.Score paid", which contradicted
+    # the free pivot AND the initialize instructions — directory listings that
+    # read this manifest were advertising merona as part-paid. All four tools
+    # are free; the manifest now says so.
+    "description": "Trust tooling for agents, free — check before you pay. "
+                   "merona is the independent x402 settlement index: verify a "
+                   "seller wallet's payout integrity and wash-aware grade "
+                   "before your agent sends funds. All four tools free — no "
+                   "key, no signup. (m.Score has an optional x402 receipts "
+                   "path at $0.001/call for a settlement-receipted response.)",
     "endpoint": "/mcp",
     "transport": "streamable-http",
     "protocolVersion": MCP_PROTOCOL,
@@ -2745,6 +3149,59 @@ MCP_MANIFEST = {
               for t in MCP_TOOLS],
     "site": "https://merona.io",
     "free_feed": "https://merona.io/mismatches.json",
+}
+
+# Public agent card — the A2A-style "who are you, what do you offer" manifest
+# an agent-discovery crawler fetches BEFORE anything else. Served free at
+# /v1/agent-card.json, /v1/agent.json and /.well-known/agent.json (agents look
+# under all three). Until 2026-08-16 those paths fell through to the paid
+# lane's 401 — so ~17 agent-card fetches a window were told "pay or send a
+# key" by a service that is entirely free. The single worst first impression
+# for exactly the audience we want. Benefit-framed, lists what each tool
+# returns, and is unambiguous that calling is free.
+AGENT_CARD = {
+    "name": "merona",
+    "title": "merona — trust tooling for agents",
+    "description": "Check before you pay. Independent x402 settlement index: "
+                   "verify a seller wallet's payout integrity and wash-aware "
+                   "grade before your agent sends funds. Free — no key, no "
+                   "signup.",
+    "url": PUBLIC_BASE,
+    "site": "https://merona.io",
+    "pricing": "free — no key, no signup",
+    "protocols": {
+        "mcp": {"endpoint": PUBLIC_BASE + "/mcp",
+                "transport": "streamable-http", "manifest": "/mcp.json"},
+        "rest": {"base": PUBLIC_BASE + "/v1/", "auth": "none required"},
+    },
+    "skills": [
+        {"id": "payto_check",
+         "name": "payTo integrity check",
+         "description": "Does an x402 endpoint or wallet pay out where it "
+                        "claims? Returns catalog-vs-live payout mismatch, "
+                        "dated rotation history, on-chain settlement presence.",
+         "invoke": {"mcp_tool": "payto_check",
+                    "rest": "GET /check?q=<wallet|url>"}, "cost": "free"},
+        {"id": "trust_score",
+         "name": "wash-aware seller grade (m.Score)",
+         "description": "A–F seller grade with component breakdown, multi-hop "
+                        "wash-cycle flags and a re-derivable snapshot hash.",
+         "invoke": {"mcp_tool": "trust_score",
+                    "rest": "GET /v1/trust/{chain}/{address}"},
+         "cost": "free (optional x402 receipts path, $0.001/call)"},
+        {"id": "mismatch_feed",
+         "name": "payout-mismatch feed",
+         "description": "Endpoints advertising one payout wallet while asking "
+                        "payers for another — nightly, machine-readable.",
+         "invoke": {"mcp_tool": "mismatch_feed",
+                    "rest": "GET /mismatches.json"}, "cost": "free"},
+        {"id": "clean_stats",
+         "name": "wash-adjusted volume",
+         "description": "Settlement volume per chain after funded loops and "
+                        "self-dealing cycles are removed.",
+         "invoke": {"mcp_tool": "clean_stats"}, "cost": "free"},
+    ],
+    "contact": "hello@merona.io",
 }
 
 # Served at /.well-known/glama.json so the Glama directory listing can be
@@ -2831,6 +3288,14 @@ CRAWLERS = {
          "purpose": "x402 body-shape survey (x402Version/scheme/network "
                     "drift) over the deterministic endpoint rotation",
          "pays": False, "source": "collectors/v2watch.py"},
+        {"ua": "merona-mcp-probe/0.1 (read-only research; hello@merona.io)",
+         "purpose": "MCP-registry endpoint discovery (collectors/mcp_"
+                    "endpoints.py): connects to payment-flavored MCP servers "
+                    "and runs the free initialize + tools/list handshake, "
+                    "plus at most one UNPAID tools/call per gated tool to "
+                    "capture its x402 payment instructions — never sends a "
+                    "payment or an X-PAYMENT header",
+         "pays": False, "source": "indexer/mcp_client.py"},
         {"ua": "x402-index-liveness/1.0 (+read-only probe)",
          "purpose": "nightly liveness + 402-shape probe; never sends "
                     "X-PAYMENT",
@@ -2941,7 +3406,9 @@ def _mcp_tool_call(handler, name: str, args: dict):
         return {"meta": feed.get("meta"),
                 "catalog_vs_live": (feed.get("catalog_vs_live") or [])[:10],
                 "payto_rotation_count":
-                    len(feed.get("payto_rotation") or [])}
+                    len(feed.get("payto_rotation") or []),
+                "mcp_x402": (feed.get("mcp_x402") or [])[:10],
+                "mcp_x402_count": len(feed.get("mcp_x402") or [])}
     if name == "clean_stats":
         rows = _query(
             "SELECT chain, clean_settlements, clean_volume_usd, measured_date "
@@ -2984,7 +3451,14 @@ def _mcp_tool_call(handler, name: str, args: dict):
             if code != 200:
                 return {"error": obj, "status": code,
                         "note": "not settled — you were not charged"}
-            ok2, receipt, payer, err = x402pay.settle(pay, resource, PAY_DESC)
+            try:
+                ok2, receipt, payer, err = x402pay.settle(pay, resource, PAY_DESC)
+            except Exception as e:                       # M2, MCP path
+                print(f"[trust-api] mcp settle error: {type(e).__name__}: "
+                      f"{str(e)[:160]}", flush=True)
+                ok2, receipt, err = False, None, (
+                    "payment layer error — settlement outcome unknown; "
+                    "check on-chain before paying again")
             if not ok2:
                 return {"payment_error": err,
                         "payment_required":

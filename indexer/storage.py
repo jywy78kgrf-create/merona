@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sys
 from decimal import Decimal
 from pathlib import Path
 
@@ -52,10 +53,18 @@ class _StoreBase:
         """Translate `?` placeholders to the backend's style."""
         return sql if self.PH == "?" else sql.replace("?", "%s")
 
-    def _settlement_insert_sql(self, with_facilitator: bool) -> str:
+    def _settlement_insert_sql(self, with_facilitator: bool,
+                               with_nonce: bool = True) -> str:
+        # nonce is in the live commit paths (commit_range / commit_solana_batch);
+        # the historical backfill loader has no nonce in its tuples and passes
+        # with_nonce=False, so those rows land with nonce=NULL (correct — a
+        # cheap nonce can't be reconstructed for reconstructed history).
         cols = ("tx_hash,log_index,chain,token,payer,seller,amount,"
                 "block_number,block_timestamp")
         n = 9
+        if with_nonce:
+            cols += ",nonce"
+            n += 1
         if with_facilitator:
             cols += ",facilitator"
             n += 1
@@ -109,10 +118,22 @@ class _StoreBase:
                   block_number   {self.BIGINT} NOT NULL,
                   block_timestamp {self.BIGINT},
                   facilitator    TEXT,
+                  nonce          TEXT,
                   PRIMARY KEY (tx_hash, log_index)
                 )""",
             "CREATE INDEX IF NOT EXISTS ix_settlements_seller ON settlements(seller)",
             "CREATE INDEX IF NOT EXISTS ix_settlements_block ON settlements(block_number)",
+            # MIN/MAX(block_number) WHERE chain=? — the per-chain frontier read in
+            # stats(), on the nightly's hot path (the gap-check right after Base).
+            # Without a LEADING-chain index, Postgres satisfies it by walking
+            # ix_settlements_block inward from the GLOBAL min/max, skipping every
+            # higher-numbered row belonging to other chains (Arbitrum ~280M,
+            # Optimism ~128M, Solana slots) before it reaches this chain's extreme.
+            # On the 20M-row Base table that scan ran past the statement timeout and
+            # hung the ENTIRE nightly at the gap-check for ~14h (2026-08-26 incident);
+            # the composite turns it into an instant index seek (~0.01s).
+            "CREATE INDEX IF NOT EXISTS ix_settlements_chain_block "
+            "ON settlements(chain, block_number)",
             "CREATE INDEX IF NOT EXISTS ix_settlements_ts ON settlements(block_timestamp)",
             # x402-scoping filters `WHERE chain=? AND facilitator IN (...)`; without
             # this the nightly scoped readout full-scans the settlements table.
@@ -141,6 +162,12 @@ class _StoreBase:
                   last_signature TEXT,
                   last_slot      {self.BIGINT},
                   backfilled_to_start {self.BIGINT} NOT NULL DEFAULT 0,
+                  -- deep-backlog streaming backfill state (both NULL when idle):
+                  -- backfill_before = descending anchor {{sig,slot}} (the `before`
+                  -- for the next window); backfill_top = {{sig,slot}} head-at-start,
+                  -- the collapse target for last_signature when the drain finishes.
+                  backfill_before TEXT,
+                  backfill_top    TEXT,
                   updated_at     TEXT
                 )""",
             # Dark-matter canary: daily per-chain per-mechanism ratio of what the
@@ -254,6 +281,19 @@ class _StoreBase:
                   amount_usd    REAL,
                   seller_wallet TEXT,
                   service       TEXT,
+                  -- DECLARED payment-flow fields (2026-08-27): the x402 scheme
+                  -- name + the settlement-flow keys from each accepts leg's
+                  -- `extra` object (paymentFlow/captureMode/assetTransferMethod
+                  -- protocol-reserved in spec 6.1; autoCapture is the legacy
+                  -- v1.0 selector removed by PR 3197, kept to detect stragglers).
+                  -- These are what a seller ADVERTISES, not verified truth —
+                  -- the claim side of merona's claim-vs-settled cross-check.
+                  -- Usually NULL today (early spec); the series starts now.
+                  scheme                 TEXT,
+                  payment_flow           TEXT,
+                  capture_mode           TEXT,
+                  auto_capture           TEXT,
+                  asset_transfer_method  TEXT,
                   PRIMARY KEY (measured_date, resource, accept_index)
                 )""",
             # Cross-tracker reconciliation — other trackers' headline numbers
@@ -465,11 +505,62 @@ class _StoreBase:
                         "(measured_date, resource, accept_index)")
         self.db.commit()
 
+    def _migrate_bazaar_census_flow_fields(self) -> None:
+        """Additive migration (2026-08-27): add the DECLARED payment-flow
+        columns to a bazaar_census created before they existed. A fresh table
+        already carries them from _schema_statements(), so this is a no-op there
+        (detected column-by-column). Additive and forward-only — no backfill,
+        no PK change, changes no published number. Both backends spell the add
+        the same (plain nullable TEXT); SQLite's ADD COLUMN has no IF NOT EXISTS,
+        hence the check-then-add. Idempotent."""
+        have = self._table_columns("bazaar_census")
+        want = ("scheme", "payment_flow", "capture_mode", "auto_capture",
+                "asset_transfer_method")
+        missing = [c for c in want if c not in have]
+        if not missing:
+            return
+        cur = self.db.cursor()
+        for col in missing:
+            cur.execute(f"ALTER TABLE bazaar_census ADD COLUMN {col} TEXT")
+        self.db.commit()
+
+    def _migrate_solana_backfill(self) -> None:
+        """Additive migration (2026-08-29): add the streaming-backfill anchor
+        columns to a solana_cursors created before they existed. A fresh table
+        already carries them, so this is a no-op there. Additive, forward-only,
+        both nullable TEXT — no PK change, no backfill, changes no published
+        number. Idempotent (check-then-add, SQLite has no ADD COLUMN IF NOT
+        EXISTS)."""
+        have = self._table_columns("solana_cursors")
+        for col in ("backfill_before", "backfill_top"):
+            if col not in have:
+                self.db.cursor().execute(
+                    f"ALTER TABLE solana_cursors ADD COLUMN {col} TEXT")
+        self.db.commit()
+
+    def _migrate_settlements_nonce(self) -> None:
+        """Additive migration (2026-09-03): the EIP-3009 authorization nonce
+        column on settlements. THE nightly indexer writes this column, so it
+        MUST be added by the indexer's own schema pass — not by a serving-only
+        migration the nightly never runs. (2026-09-04: shipping the writing
+        code with the column behind deploy/migrations/ broke the nightly with
+        UndefinedColumn — the exact ordering this self-heal prevents.) Additive,
+        forward-only, nullable TEXT; no PK change, no backfill, changes no
+        published number. Idempotent (check-then-add; SQLite has no ADD COLUMN
+        IF NOT EXISTS)."""
+        if "nonce" not in self._table_columns("settlements"):
+            self.db.cursor().execute(
+                "ALTER TABLE settlements ADD COLUMN nonce TEXT")
+        self.db.commit()
+
     def _init_schema(self) -> None:
         cur = self.db.cursor()
         for stmt in self._schema_statements():
             cur.execute(stmt)
         self._migrate_bazaar_census()
+        self._migrate_bazaar_census_flow_fields()
+        self._migrate_solana_backfill()
+        self._migrate_settlements_nonce()
         row = cur.execute(
             "SELECT value FROM meta WHERE key='schema_version'").fetchone()
         if row is None:
@@ -505,7 +596,8 @@ class _StoreBase:
             for r in rows:
                 cur.execute(ins, (r["tx_hash"], r["log_index"], r["chain"],
                                   r["token"], r["payer"], r["seller"], r["amount"],
-                                  r["block_number"], r["block_timestamp"]))
+                                  r["block_number"], r["block_timestamp"],
+                                  r.get("nonce")))
             cur.execute(self._range_upsert_sql(),
                         (chain, from_block, to_block, len(rows), indexed_at))
             self.db.commit()
@@ -565,6 +657,43 @@ class _StoreBase:
             (relayer, signature, slot, indexed_at))
         self.db.commit()
 
+    def get_solana_backfill(self, relayer: str):
+        """(before, top) for an in-progress deep-backlog backfill, each a
+        {'sig','slot'} dict or None. Both None => no backfill in progress."""
+        row = self.db.execute(
+            self.q("SELECT backfill_before, backfill_top FROM solana_cursors "
+                   "WHERE relayer=?"), (relayer,)).fetchone()
+        if not row:
+            return (None, None)
+        before = json.loads(row[0]) if row[0] else None
+        top = json.loads(row[1]) if row[1] else None
+        return (before, top)
+
+    def set_solana_backfill(self, relayer: str, before, top,
+                            indexed_at: str) -> None:
+        """Persist the backfill anchors (before/top as {'sig','slot'} dicts or
+        None). Upserts the row so a relayer mid-backfill survives a crash and
+        resumes from `before`. Bumps updated_at so --status shows live activity
+        even while last_signature is held at the pre-backfill frontier."""
+        self.db.execute(
+            self.q("INSERT INTO solana_cursors"
+                   "(relayer,backfill_before,backfill_top,updated_at) "
+                   "VALUES(?,?,?,?) ON CONFLICT(relayer) DO UPDATE SET "
+                   "backfill_before=excluded.backfill_before, "
+                   "backfill_top=excluded.backfill_top, "
+                   "updated_at=excluded.updated_at"),
+            (relayer, json.dumps(before) if before else None,
+             json.dumps(top) if top else None, indexed_at))
+        self.db.commit()
+
+    def clear_solana_backfill(self, relayer: str) -> None:
+        """Clear both anchors — called at collapse, once the drain reaches the
+        old frontier and last_signature has been advanced to the head-at-start."""
+        self.db.execute(
+            self.q("UPDATE solana_cursors SET backfill_before=NULL, "
+                   "backfill_top=NULL WHERE relayer=?"), (relayer,))
+        self.db.commit()
+
     def commit_solana_batch(self, rows: list[dict]) -> int:
         """Idempotent insert of Solana settlement rows (same table/PK as Base:
         tx_hash=signature, log_index=instruction index). Returns rows inserted."""
@@ -576,6 +705,7 @@ class _StoreBase:
                 cur.execute(ins, (r["tx_hash"], r["log_index"], r["chain"],
                                   r["token"], r["payer"], r["seller"], r["amount"],
                                   r["block_number"], r["block_timestamp"],
+                                  r.get("nonce"),          # None on Solana (no EIP-3009 nonce)
                                   r.get("facilitator")))
                 inserted += cur.rowcount  # 1 inserted, 0 ignored (dupe) — both backends
             self.db.commit()
@@ -757,16 +887,24 @@ class _StoreBase:
             cur.execute(
                 self.q("INSERT INTO bazaar_census(measured_date,resource,"
                        "accept_index,domain,network,asset,amount_raw,amount_usd,"
-                       "seller_wallet,service) VALUES(?,?,?,?,?,?,?,?,?,?) "
+                       "seller_wallet,service,scheme,payment_flow,capture_mode,"
+                       "auto_capture,asset_transfer_method) "
+                       "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                        "ON CONFLICT(measured_date,resource,accept_index) DO UPDATE SET "
                        "domain=excluded.domain,network=excluded.network,"
                        "asset=excluded.asset,amount_raw=excluded.amount_raw,"
                        "amount_usd=excluded.amount_usd,"
-                       "seller_wallet=excluded.seller_wallet,service=excluded.service"),
+                       "seller_wallet=excluded.seller_wallet,service=excluded.service,"
+                       "scheme=excluded.scheme,payment_flow=excluded.payment_flow,"
+                       "capture_mode=excluded.capture_mode,"
+                       "auto_capture=excluded.auto_capture,"
+                       "asset_transfer_method=excluded.asset_transfer_method"),
                 (measured_date, r["resource"], r.get("accept_index", 0),
                  r.get("domain"), r.get("network"), r.get("asset"),
                  r.get("amount_raw"), r.get("amount_usd"),
-                 r.get("seller_wallet"), r.get("service")))
+                 r.get("seller_wallet"), r.get("service"),
+                 r.get("scheme"), r.get("payment_flow"), r.get("capture_mode"),
+                 r.get("auto_capture"), r.get("asset_transfer_method")))
         self.db.commit()
         return len(rows)
 
@@ -960,6 +1098,15 @@ class _StoreBase:
     def close(self) -> None:
         self.db.close()
 
+    def reconnect(self) -> bool:
+        """Replace a broken connection with a fresh one, or return False.
+
+        Backends that can't (SQLite: the file handle doesn't die this way)
+        just say no. The Postgres override makes a mid-run connection death —
+        a pooler culling a long session, a failover — cost one errored
+        section instead of every remaining section of the night."""
+        return False
+
 
 class Store(_StoreBase):
     """SQLite backend (default; local + tests + zero-infra Actions)."""
@@ -993,9 +1140,49 @@ class PostgresStore(_StoreBase):
     def __init__(self, url: str, init_schema: bool = True):
         import psycopg  # lazy: SQLite-only envs (tests/Actions) need no driver
         self.url = url
-        self.db = psycopg.connect(url, autocommit=False)
+        # TCP keepalives + transmit timeout — the 2026-08-26 incident's other
+        # half. Twice that night the DB peer (Supabase pooler / a failover)
+        # silently killed the connection mid-query, and the client sat in a
+        # blocking read FOREVER: the gap-check froze the nightly ~14h, and the
+        # wash pass froze again at ~22:19 with pg_stat_activity showing NO
+        # server-side query — a wait on a reply that could never come. No
+        # statement_timeout can help there (the statement is already gone);
+        # only the transport layer can notice the peer is dead. With these,
+        # a vanished peer surfaces as an OperationalError in ~1 minute, which
+        # every per-section try/except already handles (carry forward, next
+        # section) instead of hanging the whole run.
+        self.db = self._connect()
         if init_schema:
             self._init_schema()
+
+    def _connect(self):
+        import psycopg
+        return psycopg.connect(
+            self.url, autocommit=False,
+            keepalives=1,            # probe an idle connection...
+            keepalives_idle=30,      # ...after 30s idle
+            keepalives_interval=10,  # re-probe every 10s
+            keepalives_count=3,      # dead after 3 misses (~60s total)
+            # and bound unacknowledged sends the same way (ms)
+            tcp_user_timeout=90_000,
+        )
+
+    def reconnect(self) -> bool:
+        """Swap a dead connection for a live one. Uncommitted work is lost —
+        exactly right for this codebase: every write path commits per batch
+        and is resumable from its ledger/cursor, so the replacement connection
+        simply picks up at the last committed state. Returns False if a fresh
+        connection can't be established either (DB actually down)."""
+        try:
+            self.db.close()
+        except Exception:
+            pass
+        try:
+            self.db = self._connect()
+            return True
+        except Exception as e:
+            print(f"[storage] reconnect failed (db down?): {e}", file=sys.stderr)
+            return False
 
     # NOTE: the probe's pg_trgm GIN indexes are deliberately NOT created here.
     # CREATE EXTENSION needs a privilege the writer role may lack, and any

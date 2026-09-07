@@ -42,7 +42,7 @@ SELLER_BASELINE = "0x" + "b1" * 20     # case (d): honest control
 def _mk_tx(store, facilitator=RELAYER):
     """Returns a tx(payer, seller, usd, count=1) closure, same shape as the
     helper in test_wash_cycles.py's _seed()."""
-    ins = store._settlement_insert_sql(with_facilitator=True)
+    ins = store._settlement_insert_sql(with_facilitator=True, with_nonce=False)
     n = [0]
 
     def tx(payer, seller, usd, count=1):
@@ -127,10 +127,12 @@ def test_concentrated_seller_excluded(tmp_path, monkeypatch):
     assert ": 1 sellers" in note
 
     flagged, thr = _signal_thresholds(s, SELLER_CONC)
-    assert flagged == 1
-    # thresholds carries the concentration knobs, not the tops-loop ones —
-    # this row is the concentration write (same PK as the tops-loop row,
-    # which the concentration scan intentionally supersedes for the day)
+    # v5 (M7): concentration is a cap signal, never a conduct flag — the
+    # row carries the share and the knobs, and `flagged` stays as the
+    # lookback left it (nothing else fired here → 0).
+    assert flagged == 0
+    assert thr["concentration"] is True
+    assert thr["top_payer_vol_share"] >= wash.CONC_SHARE
     assert thr["conc_share"] == wash.CONC_SHARE
     assert thr["conc_min_tx"] == wash.CONC_MIN_TX
     s.close()

@@ -35,11 +35,13 @@ OUT = ROOT / "data" / "indexer" / "payto_mismatches.json"
 FEED_CAP = 500          # per section; truncation is recorded, never silent
 
 DISCLAIMER = (
-    "Recorded facts, not accusations. Each entry states what the public "
-    "catalog advertised and what the endpoint itself asked for (or previously "
-    "advertised), with dates. A payout-address change or divergence can be "
-    "legitimate (wallet rotation, multi-wallet ops, catalog lag). Verify "
-    "before acting; verify before quoting.")
+    "Recorded facts, not accusations. Each entry states two things only: what "
+    "the public catalog advertised and what the endpoint itself asked for (or "
+    "previously advertised), each with a date. A divergence is not itself "
+    "evidence of wrongdoing — benign causes are common (key/wallet rotation, "
+    "multi-wallet ops, config or deployment change, catalog lag). merona does "
+    "not assert why a value differs. Verify before acting; verify before "
+    "quoting.")
 
 
 # The catalog and live 402 bodies name the same chain inconsistently in the
@@ -204,6 +206,19 @@ def compute_feed(store) -> dict:
             "latest_change": max(d["first_seen"] for d in timeline)})
     rotations.sort(key=lambda d: d["latest_change"], reverse=True)
 
+    # --- 3. x402-gated tools behind MCP servers (mcp-registry discovery) -----
+    # Same recorded-fact shape as catalog_vs_live, sourced from the MCP
+    # discovery pass (collectors/mcp_endpoints.py -> data/collectors/
+    # mcp_endpoints) instead of the Bazaar catalog. Fail-soft: if the pass has
+    # never run (no dir/file), the section is empty and the rest of the feed
+    # is unaffected. See indexer/mcp_census.py for the shaping/mismatch rule.
+    try:
+        import mcp_census
+        mcp_rows, mcp_probe_date = mcp_census.load_latest()
+        mcp_x402, mcp_wallets = mcp_census.build_mcp_section(mcp_rows)
+    except Exception:
+        mcp_x402, mcp_wallets, mcp_probe_date = [], set(), None
+
     # --- enrich with the one thing only a settlement index can add ----------
     wallets: set = set()
     for e in catalog_vs_live[:FEED_CAP]:
@@ -211,7 +226,11 @@ def compute_feed(store) -> dict:
         wallets.update(e["live_paytos"])
     for e in rotations[:FEED_CAP]:
         wallets.update(d["payto"] for d in e["timeline"])
+    wallets.update(w for w in mcp_wallets if w)
     seen = _seen_onchain(store, wallets)
+    for e in mcp_x402:
+        e["advertised_seen_onchain"] = seen.get(e["advertised_payto"])
+        e["live_seen_onchain"] = seen.get(e["live_payto"])
     for e in catalog_vs_live:
         e["advertised_seen_onchain"] = seen.get(e["advertised_payto"])
         e["live_seen_onchain"] = {p: seen.get(p) for p in e["live_paytos"]}
@@ -224,24 +243,35 @@ def compute_feed(store) -> dict:
         truncated["catalog_vs_live"] = len(catalog_vs_live) - FEED_CAP
     if len(rotations) > FEED_CAP:
         truncated["payto_rotation"] = len(rotations) - FEED_CAP
+    if len(mcp_x402) > FEED_CAP:
+        truncated["mcp_x402"] = len(mcp_x402) - FEED_CAP
 
+    mcp_mismatches = sum(1 for e in mcp_x402 if e["mismatch"])
     return {
         "meta": {
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "source": "merona.io settlement index — free payTo integrity feed",
-            "as_of": {"catalog": census_date, "live_probe": offers_date},
+            "as_of": {"catalog": census_date, "live_probe": offers_date,
+                      "mcp_probe": mcp_probe_date},
             "method": ("catalog_vs_live: Bazaar catalog payTo vs the payTo the "
                        "same URL returned to a no-payment 402 probe. "
                        "payto_rotation: dated history of advertised payTo "
-                       "changes per listing. seen_onchain: address has "
+                       "changes per listing. mcp_x402: x402-gated tools "
+                       "discovered behind MCP servers (official MCP registry); "
+                       "advertised_payto (tool schema) vs live_payto (the "
+                       "tool's unpaid accepts), mismatch true only when both "
+                       "are known and differ. seen_onchain: address has "
                        "received at least one settlement in our index."),
             "disclaimer": DISCLAIMER,
             "counts": {"catalog_vs_live": len(catalog_vs_live),
-                       "payto_rotation": len(rotations)},
+                       "payto_rotation": len(rotations),
+                       "mcp_x402": len(mcp_x402),
+                       "mcp_x402_mismatch": mcp_mismatches},
             **({"truncated": truncated} if truncated else {}),
         },
         "catalog_vs_live": catalog_vs_live[:FEED_CAP],
         "payto_rotation": rotations[:FEED_CAP],
+        "mcp_x402": mcp_x402[:FEED_CAP],
     }
 
 
@@ -255,7 +285,7 @@ def search_feed(feed: dict, q: str, cap: int = 25) -> dict:
     explicitly. This checks payTo-integrity signals only."""
     q = (q or "").strip()
     is_addr = q.startswith(("0x", "0X")) or ("/" not in q and "." not in q)
-    cvl, rot = [], []
+    cvl, rot, mcp = [], [], []
     if is_addr:
         a = _norm(q)
         for e in feed.get("catalog_vs_live", []):
@@ -264,6 +294,9 @@ def search_feed(feed: dict, q: str, cap: int = 25) -> dict:
         for e in feed.get("payto_rotation", []):
             if any(t.get("payto") == a for t in e.get("timeline", [])):
                 rot.append(e)
+        for e in feed.get("mcp_x402", []):
+            if e.get("advertised_payto") == a or e.get("live_payto") == a:
+                mcp.append(e)
     else:
         try:
             from urllib.parse import urlparse
@@ -278,16 +311,25 @@ def search_feed(feed: dict, q: str, cap: int = 25) -> dict:
             r = e.get("resource") or ""
             if r == q or (host and host in r):
                 rot.append(e)
+        for e in feed.get("mcp_x402", []):
+            # match the endpoint URL/host or the MCP server name (agents look
+            # a server up by either)
+            r = e.get("endpoint_url") or ""
+            name = e.get("server_name") or ""
+            if r == q or name == q or (host and host in r):
+                mcp.append(e)
     meta = feed.get("meta", {})
+    found = len(cvl) + len(rot) + len(mcp)
     return {
         "query": q, "query_type": "address" if is_addr else "endpoint",
         "as_of": meta.get("as_of"),
-        "records_found": len(cvl) + len(rot),
+        "records_found": found,
         "catalog_vs_live": cvl[:cap],
         "payto_rotation": rot[:cap],
+        "mcp_x402": mcp[:cap],
         "note": ("no payTo-integrity records for this query — absence of a "
                  "record is NOT a clearance; this checks payout-address "
-                 "integrity signals only" if not (cvl or rot) else
+                 "integrity signals only" if not found else
                  "records are facts with dates, not accusations — see "
                  "disclaimer"),
         "disclaimer": meta.get("disclaimer"),
@@ -296,15 +338,32 @@ def search_feed(feed: dict, q: str, cap: int = 25) -> dict:
     }
 
 
+_STR_CAP = 512
+
+
+def _bound(v):
+    """(L15) Every string in the public feed came from a seller's catalog
+    entry or an MCP server's own response — attacker-controlled. Cap them so a
+    10MB tool description can't become a 10MB public JSON."""
+    if isinstance(v, str):
+        return v if len(v) <= _STR_CAP else v[:_STR_CAP] + "…[truncated]"
+    if isinstance(v, list):
+        return [_bound(x) for x in v[:1000]]
+    if isinstance(v, dict):
+        return {str(k)[:200]: _bound(x) for k, x in v.items()}
+    return v
+
+
 def write_feed(store, out: Path = OUT) -> dict:
-    feed = compute_feed(store)
+    feed = _bound(compute_feed(store))
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(feed, indent=1, sort_keys=True))
     tmp.replace(out)   # atomic: the served file is never half-written
     c = feed["meta"]["counts"]
     print(f"[payto-watch] feed written: {c['catalog_vs_live']} catalog-vs-live, "
-          f"{c['payto_rotation']} rotations -> {out}")
+          f"{c['payto_rotation']} rotations, {c['mcp_x402']} mcp-x402 "
+          f"({c['mcp_x402_mismatch']} mismatch) -> {out}")
     return feed
 
 

@@ -33,6 +33,20 @@ class FakeSol:
             return list(self._sigs)
         return list(self._sigs[names.index(until_sig) + 1:])
 
+    def signatures_window(self, address, until_sig, before=None,
+                          max_sigs=5000, page=1000):
+        # chronological slice newer than until_sig and older than `before`,
+        # returned NEWEST-first, capped at max_sigs (mirrors the real pager)
+        names = [s["signature"] for s in self._sigs]
+        lo = names.index(until_sig) + 1 if until_sig else 0
+        hi = names.index(before) if before else len(self._sigs)
+        newest_first = list(reversed(self._sigs[lo:hi]))
+        return newest_first[:max_sigs]
+
+    def head_signature(self, address):
+        s = self._sigs[-1]
+        return (s["signature"], s["slot"])
+
     def _call(self, method, params):
         return list(reversed(self._sigs))     # RPC returns newest-first
 
@@ -44,9 +58,12 @@ class FakeSol:
 def _fake_decode(tx, sig):
     if not tx:
         return []
+    # facilitator = the relayer being walked: these fakes model the relayer's
+    # OWN fee-paid txs, which is what the H5(a) fee-payer filter keeps.
     return [dict(tx_hash=sig, log_index=j, chain="solana", token="usdc",
                  payer="p", seller="s%d" % j, amount=1,
-                 block_number=tx["slot"], block_timestamp=0)
+                 block_number=tx["slot"], block_timestamp=0,
+                 facilitator=REL)
             for j in range(tx["n"])]
 
 

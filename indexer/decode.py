@@ -73,7 +73,27 @@ def decode_transfer(log: dict, chain: str = "base") -> dict:
         ),
         "tx_hash": log["transactionHash"].lower(),
         "log_index": int(log["logIndex"], 16),
+        # EIP-3009 authorization nonce — NOT in the Transfer log; bound by the
+        # caller from the matching AuthorizationUsed event when unambiguous
+        # (see index_base.index_subrange). None until then, and None forever on
+        # rails without an EIP-3009 nonce (Solana).
+        "nonce": None,
     }
+
+
+def authorization_nonce(log: dict) -> str:
+    """The bytes32 nonce from an AuthorizationUsed(authorizer, nonce) log —
+    topic 2, kept as the full 0x + 64-hex string (a random value, not
+    sequential). Raises on a malformed topic count so a filter mistake can't
+    bind a garbage nonce to a settlement."""
+    topics = log.get("topics") or []
+    if len(topics) != 3:
+        raise ValueError(f"AuthorizationUsed expects 3 topics, got {len(topics)}")
+    n = topics[2]
+    h = n[2:] if n.startswith("0x") else n
+    if len(h) != 64:
+        raise ValueError(f"nonce not 32 bytes: {n!r}")
+    return "0x" + h.lower()
 
 
 def is_facilitator_settlement(tx_from: str, relayer_set: set[str]) -> bool:

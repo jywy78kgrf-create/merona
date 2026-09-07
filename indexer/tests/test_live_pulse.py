@@ -73,6 +73,13 @@ class FakeClient:
     def get_transaction(self, tx):
         return {"from": self.tx_from.get(tx, OUTSIDER)}
 
+    def get_transactions_from(self, tx_hashes, batch_size=100):
+        # mirrors ChainClient.get_transactions_from: {tx_lower: from_lower}
+        return {h.lower(): (self.tx_from.get(h)
+                            or self.tx_from.get(h.lower())
+                            or OUTSIDER).lower()
+                for h in tx_hashes}
+
 
 def _publish_baseline(s, head):
     """The anchor is the PUBLISHED dashboard baseline's block edge — the metrics
@@ -180,7 +187,7 @@ def test_catchup_is_chunked(tmp_path, monkeypatch):
 
 
 def _put_settlement(s, block, facilitator, i):
-    ins = s._settlement_insert_sql(with_facilitator=True)
+    ins = s._settlement_insert_sql(with_facilitator=True, with_nonce=False)
     s.db.execute(ins, (f"0x{block}{i}", i, "base", BASE.usdc, PAYER, SELLER,
                        "1", block, 1700000000, facilitator))
 
@@ -196,7 +203,7 @@ def test_stale_baseline_caps_the_window_and_still_produces_a_number(
     the RPC call stays inside a range it can answer and the chain produces a
     live number rather than erroring forever."""
     s = setup(tmp_path, monkeypatch, anchor=100)
-    monkeypatch.setattr(live_pulse, "PULSE_MAX_WINDOW_BLOCKS", 50)
+    monkeypatch.setattr(live_pulse, "pulse_max_window", lambda name, _n=50: _n)
     logs = [
         alog("0xold", PAYER, 105),                  # inside the full gap,
         tlog("0xold", PAYER, SELLER, 105),           # OUTSIDE the capped
@@ -227,7 +234,8 @@ def test_window_within_cap_is_byte_for_byte_unchanged(tmp_path, monkeypatch):
     the full [anchor, head] window, a cumulative delta, and no capped
     markers."""
     s = setup(tmp_path, monkeypatch, anchor=100)
-    monkeypatch.setattr(live_pulse, "PULSE_MAX_WINDOW_BLOCKS", 5000)
+    monkeypatch.setattr(live_pulse, "pulse_max_window",
+                        lambda name, _n=5000: _n)
     logs = [alog("0xa1", PAYER, 105), tlog("0xa1", PAYER, SELLER, 105)]
     cl = FakeClient(110, logs, {"0xa1": RELAYER})
     state = live_pulse.tick(s, {}, mk_client=lambda ch: cl)
@@ -248,7 +256,7 @@ def test_capped_state_is_what_the_server_serves_honestly(tmp_path, monkeypatch):
     total: window_capped (gate), scoped_delta (the bounded, honest number),
     and window_blocks (how much of a window it actually covers)."""
     s = setup(tmp_path, monkeypatch, anchor=100)
-    monkeypatch.setattr(live_pulse, "PULSE_MAX_WINDOW_BLOCKS", 50)
+    monkeypatch.setattr(live_pulse, "pulse_max_window", lambda name, _n=50: _n)
     logs = [alog("0xnew", PAYER, 960), tlog("0xnew", PAYER, SELLER, 960)]
     cl = FakeClient(1000, logs, {"0xnew": RELAYER}, max_window=50)
     state_path = tmp_path / "live_pulse.json"
@@ -360,7 +368,7 @@ def test_stale_baseline_trim_still_keeps_the_recent_slice(tmp_path, monkeypatch)
     overrun there keeps the old most-RECENT-slice semantics — the state
     stays amber and the delta stays a recent-window count."""
     s = setup(tmp_path, monkeypatch, anchor=100)
-    monkeypatch.setattr(live_pulse, "PULSE_MAX_WINDOW_BLOCKS", 50)
+    monkeypatch.setattr(live_pulse, "pulse_max_window", lambda name, _n=50: _n)
     monkeypatch.setattr(live_pulse, "PULSE_TX_LOOKUP_CAP", 1)
     logs = [alog("0xn1", PAYER, 955), tlog("0xn1", PAYER, SELLER, 955),
             alog("0xn2", PAYER, 990), tlog("0xn2", PAYER, SELLER, 990)]
@@ -371,3 +379,16 @@ def test_stale_baseline_trim_still_keeps_the_recent_slice(tmp_path, monkeypatch)
     assert b["window_capped"] is True             # still the incident state
     assert b["scoped_delta"] == 1                 # the most recent tx (990)
     assert b["cursor"] == 1000
+
+
+def test_pulse_max_window_is_bounded_for_base(monkeypatch):
+    """Regression 2026-08-24: Base USDC is ~120 logs/block, so the full 20k
+    stale window (~2.4M logs, read twice) overran the 540s oneshot and left
+    Base stuck-stale from 08-19. Base must get a small window; lower-density
+    chains keep the default; env override wins."""
+    monkeypatch.delenv("PULSE_MAX_WINDOW_BLOCKS_BASE", raising=False)
+    assert live_pulse.pulse_max_window("base") <= 2000
+    assert live_pulse.pulse_max_window("polygon") == live_pulse._PULSE_MAX_WINDOW_DEFAULT
+    assert live_pulse.pulse_max_window("solana") == live_pulse._PULSE_MAX_WINDOW_DEFAULT
+    monkeypatch.setenv("PULSE_MAX_WINDOW_BLOCKS_BASE", "777")
+    assert live_pulse.pulse_max_window("base") == 777

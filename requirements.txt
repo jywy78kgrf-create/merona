@@ -2,3 +2,13 @@
 requests==2.33.1
 PyYAML==6.0.1
 matplotlib==3.11.0
+
+# --- added 2026-09-02: everything the code and its tests import (CI ran with
+# requests alone and could not collect the attest/trust/tempo tests) ---
+psycopg[binary]>=3.1
+eth-account>=0.13
+eth-abi>=5.0
+eth-utils>=5.0
+cryptography>=41
+PyNaCl>=1.5
+duckdb>=1.0

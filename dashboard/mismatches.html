@@ -2,78 +2,104 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>payTo mismatch feed — merona</title>
 <link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;800;900&family=JetBrains+Mono:wght@400;600;700&display=swap">
 <style>
-  :root{--bg:#f2eee8;--card:#fff;--ink:#241b31;--sub:#6d6479;--mute:#9a90a8;
-    --teal:#0f8d76;--teal2:#13a88c;--red:#c23a2b;--line:rgba(21,14,31,.09);
-    --mono:ui-monospace,'SF Mono',Menlo,Consolas,monospace;
-    --sans:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif}
-  *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);
-    -webkit-font-smoothing:antialiased;line-height:1.5}
-  .wrap{max-width:880px;margin:0 auto;padding:34px 20px 60px}
-  header{display:flex;align-items:center;gap:13px;flex-wrap:wrap}
-  .mark{width:40px;height:40px;border-radius:10px;flex:none}
-  h1{margin:0;font-size:24px;font-weight:600;letter-spacing:-.01em}
-  .badge{font-family:var(--mono);font-size:10px;letter-spacing:.16em;color:var(--teal);
-    border:1.5px solid var(--teal2);border-radius:999px;padding:4px 11px;font-weight:600}
-  .sub{width:100%;color:var(--sub);font-size:13.5px;margin-top:2px}
-  .asof{font-family:var(--mono);font-size:11px;color:var(--mute);margin-top:6px}
-  .note{background:var(--card);border:1px solid var(--line);border-radius:14px;
-    padding:12px 16px;margin:20px 0 0;font-size:12.5px;color:var(--sub);
-    box-shadow:0 2px 10px rgba(38,32,41,.06)}
-  h2{font-size:15px;font-weight:600;letter-spacing:.01em;margin:30px 0 10px;
-    display:flex;align-items:baseline;gap:8px}
-  h2 .n{font-family:var(--mono);font-size:12px;color:var(--mute);font-weight:400}
-  .entry{background:var(--card);border:1px solid var(--line);border-radius:14px;
-    padding:14px 17px;margin-bottom:10px;box-shadow:0 2px 10px rgba(38,32,41,.06)}
-  .res{font-family:var(--mono);font-size:13px;font-weight:600;word-break:break-all}
-  .row{display:flex;gap:10px;align-items:baseline;margin-top:8px;flex-wrap:wrap}
-  .lab{font-family:var(--mono);font-size:9px;letter-spacing:.16em;color:var(--mute);
-    text-transform:uppercase;width:104px;flex:none;font-weight:600}
-  .addr{font-family:var(--mono);font-size:12.5px;word-break:break-all}
-  .addr.bad{color:var(--red)}
-  .oc{font-family:var(--mono);font-size:10px;border-radius:999px;padding:2px 8px;white-space:nowrap}
-  .oc.yes{color:var(--teal);background:rgba(19,168,140,.09)}
-  .oc.no{color:var(--sub);background:rgba(21,14,31,.05)}
-  .dates{font-family:var(--mono);font-size:10px;color:var(--mute);margin-top:8px}
-  .tl{font-family:var(--mono);font-size:11px;color:var(--sub);margin-top:5px;line-height:1.7}
-  .tl b{color:var(--ink);font-weight:600}
-  .more{color:var(--mute);font-size:12px;font-family:var(--mono);margin:8px 0 0}
-  .devrow{margin-top:34px;background:var(--card);border:1px solid var(--line);border-radius:14px;
-    padding:14px 17px;font-family:var(--mono);font-size:12px;box-shadow:0 2px 10px rgba(38,32,41,.06)}
-  .devrow .k{font-size:9px;letter-spacing:.16em;color:var(--mute);text-transform:uppercase;font-weight:600}
-  .devrow a{color:var(--teal);text-decoration:none;font-weight:500}
-  .devrow div{margin:6px 0}
-  footer{margin-top:26px;font-size:11px;color:var(--mute);line-height:1.6}
-  footer a{color:var(--sub)}
-  .err{padding:40px 0;text-align:center;color:var(--sub);font-family:var(--mono);font-size:13px}
-  nav.topnav{display:flex;gap:22px;align-items:center;flex-wrap:wrap;margin-top:18px;
-    padding-bottom:12px;border-bottom:1px solid var(--line);font-family:var(--mono);
-    font-size:11px;letter-spacing:.12em;text-transform:uppercase}
-  nav.topnav a{color:var(--sub);text-decoration:none}
-  nav.topnav a:hover{color:var(--ink)}
-  nav.topnav a.active{color:var(--teal)}
+/* merona porcelain design system — see dashboard/DESIGN.md */
+:root{--bg:#f8faf9;--ink:#0d1b18;--muted:#505f58;--line:rgba(13,27,24,.13);--accent:#0f9f7a;--accent2:#34d399;--accent3:#6554e8;--coral:#b8544a;--card:rgba(255,255,255,.84);--mint:#12cf8b;--bad:#d0452f;--grey:#b9c6bf}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;font-family:Inter,ui-sans-serif,system-ui,sans-serif;font-weight:500;color:#46564d;line-height:1.5;text-rendering:optimizeLegibility;-webkit-font-smoothing:antialiased;background:radial-gradient(circle at 72% 8%,rgba(52,211,153,.16),transparent 32%),radial-gradient(circle at 18% 82%,rgba(101,84,232,.10),transparent 30%),var(--bg);overflow-x:hidden}
+a{color:inherit;text-decoration:none}
+code,pre,.mono{font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Consolas,monospace}
+.wrap{width:min(1060px,calc(100% - 40px));margin:0 auto;position:relative;z-index:2}
+/* compact porcelain header */
+.nav{position:sticky;top:0;z-index:20;background:rgba(248,250,249,.9);backdrop-filter:blur(18px);border-bottom:1px solid var(--line)}
+.nav-inner{height:76px;display:flex;align-items:center;justify-content:space-between;gap:16px}
+.brand{display:flex;gap:12px;align-items:center;min-width:0}
+.mark{flex:none;width:44px;height:44px;border-radius:13px;background:#14161c;color:#fff;display:flex;align-items:center;justify-content:center;line-height:1;font-weight:900;font-size:22px;letter-spacing:-.02em;box-shadow:0 10px 26px rgba(13,27,24,.22)}
+.mark i{font-style:normal;color:#5eead4}
+.brand-text{display:flex;flex-direction:column;gap:3px;min-width:0}
+.brand-row{display:flex;align-items:baseline;gap:12px;white-space:nowrap}
+.brand-row b{font-weight:900;font-size:22px;letter-spacing:-.05em;line-height:1;color:var(--ink)}
+.brand-row span{font-family:"JetBrains Mono",ui-monospace,monospace;font-weight:700;font-size:11px;letter-spacing:.34em;text-transform:uppercase;color:var(--coral)}
+.links{display:flex;gap:18px;color:var(--muted);font-size:12.5px;flex-wrap:nowrap}
+.links a{white-space:nowrap;position:relative}
+.links a:after{content:"";position:absolute;left:0;bottom:-5px;width:0;height:2px;border-radius:2px;background:linear-gradient(90deg,var(--accent),var(--accent3));transition:width .22s ease}
+.links a:hover{color:var(--ink)}.links a:hover:after{width:100%}
+.links a.active{color:var(--ink);font-weight:900}.links a.active:after{width:100%}
+/* section head */
+.pagehead{padding:46px 0 6px}
+.eyebrow-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.eyebrow{font-family:"JetBrains Mono",ui-monospace,monospace;font-weight:700;font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:var(--accent)}
+.pagehead h1{font-size:clamp(34px,5vw,54px);line-height:.98;letter-spacing:-.05em;margin:14px 0 14px;color:var(--ink);font-weight:900;text-wrap:balance}
+.caption{color:#4b5b53;font-weight:500;max-width:680px;line-height:1.55;margin:0;font-size:13.5px}
+.caption b{font-weight:600;color:var(--ink)}
+.badge{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:9px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;border-radius:999px;padding:4px 10px;display:inline-block;white-space:nowrap}
+.badge-mint{color:var(--accent);border:1px solid rgba(15,159,122,.35);background:rgba(52,211,153,.12)}
+/* mono as-of chip */
+.asof{display:inline-block;margin-top:14px;font-family:"JetBrains Mono",monospace;font-size:10px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:4px 9px;background:rgba(255,255,255,.6);font-variant-numeric:tabular-nums}
+/* disclaimer — recorded facts, not accusations: kept prominent */
+.note{background:var(--card);border:1px solid rgba(184,84,74,.3);border-left:4px solid var(--coral);border-radius:16px;padding:14px 18px;margin:26px 0 0;font-size:13px;color:var(--ink);font-weight:500;line-height:1.55;backdrop-filter:blur(12px);box-shadow:0 14px 40px rgba(101,84,232,.07)}
+.note:empty{display:none}
+h2{font-size:clamp(20px,2.6vw,27px);font-weight:900;letter-spacing:-.04em;color:var(--ink);margin:44px 0 14px;display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;scroll-margin-top:96px}
+h2 .n{font-family:"JetBrains Mono",monospace;font-size:11px;color:var(--muted);font-weight:400;letter-spacing:0;font-variant-numeric:tabular-nums}
+/* mismatch entries — white glass cards */
+.entry{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:15px 18px;margin-bottom:10px;backdrop-filter:blur(12px);box-shadow:0 8px 24px rgba(101,84,232,.05);transition:transform .22s ease,box-shadow .22s ease,border-color .22s ease}
+.entry:hover{transform:translateY(-2px);border-color:rgba(15,159,122,.35);box-shadow:0 16px 40px rgba(101,84,232,.11)}
+.res{font-family:"JetBrains Mono",monospace;font-size:12.5px;font-weight:700;word-break:break-all;color:var(--ink)}
+.row{display:flex;gap:10px;align-items:baseline;margin-top:8px;flex-wrap:wrap}
+.lab{font-family:"JetBrains Mono",monospace;font-size:8.5px;letter-spacing:.12em;color:var(--muted);text-transform:uppercase;width:104px;flex:none;font-weight:700}
+.addr{font-family:"JetBrains Mono",monospace;font-size:12px;word-break:break-all;font-variant-numeric:tabular-nums;color:#3d4d46}
+.addr.bad{color:var(--bad)}
+/* on-chain pills — mint seen, grey never seen */
+.oc{font-family:"JetBrains Mono",monospace;font-size:8.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;border-radius:999px;padding:2.5px 8px;white-space:nowrap}
+.oc.yes{color:var(--accent);background:rgba(52,211,153,.12);border:1px solid rgba(15,159,122,.3)}
+.oc.no{color:var(--muted);background:rgba(13,27,24,.05);border:1px solid var(--line)}
+.dates{font-family:"JetBrains Mono",monospace;font-size:9.5px;color:var(--muted);margin-top:9px;font-variant-numeric:tabular-nums}
+.tl{font-family:"JetBrains Mono",monospace;font-size:10.5px;color:var(--muted);margin-top:6px;line-height:1.8;font-variant-numeric:tabular-nums}
+.tl b{color:var(--ink);font-weight:700}
+.more{color:var(--muted);font-size:11px;font-family:"JetBrains Mono",monospace;margin:8px 0 0}
+.devrow{margin-top:36px;background:var(--card);border:1px solid var(--line);border-radius:18px;padding:15px 18px;font-family:"JetBrains Mono",monospace;font-size:11.5px;backdrop-filter:blur(12px);box-shadow:0 14px 40px rgba(101,84,232,.07);color:#3d4d46}
+.devrow .k{font-size:8.5px;letter-spacing:.14em;color:var(--muted);text-transform:uppercase;font-weight:700}
+.devrow a{color:var(--accent3);text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px;font-weight:500}
+.devrow a:hover{color:var(--accent)}
+.devrow div{margin:6px 0}
+.err{padding:40px 0;text-align:center;color:var(--muted);font-family:"JetBrains Mono",monospace;font-size:12.5px}
+/* porcelain footer (verbatim from dashboard/index.html) */
+.footer{position:relative;z-index:2;border-top:1px solid var(--line);color:var(--muted);padding:30px 0 46px;background:rgba(248,250,249,.92);margin-top:70px}
+.footer-inner{display:flex;justify-content:space-between;gap:18px;flex-wrap:wrap;font-size:13px}
+.footlinks{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:11.5px;line-height:2.1;text-align:center;color:var(--muted);margin-bottom:20px}
+.footlinks a{color:var(--accent3);text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px;transition:color .18s ease}
+.footlinks a:hover{color:var(--accent)}
+.footlinks .sep{opacity:.5;margin:0 6px}
+.footlinks .foottag{display:block;margin-bottom:6px;color:#3c4a45}
+@media(max-width:980px){.links{display:none}.nav-inner{height:66px}.mark{width:40px;height:40px;font-size:20px}.brand-row b{font-size:20px}.brand-row span{letter-spacing:.2em}}
+@media(max-width:620px){.brand-row span{display:none}.wrap{width:min(100% - 26px,1060px)}}
 </style>
 </head>
 <body>
-<div class="wrap">
-<header>
-  <svg class="mark" viewBox="0 0 100 100" aria-hidden="true"><rect width="100" height="100" rx="24" fill="#0d0b11"/><text x="38" y="66" font-family="sans-serif" font-weight="600" font-size="52" fill="#efe9e2" text-anchor="middle">m</text><rect x="66" y="56" width="11" height="11" rx="2.5" fill="#2fd6c3"/></svg>
-  <h1>payTo mismatch feed</h1>
-  <span class="badge">FREE · NO KEY · NO SIGNUP</span>
-  <div class="sub">The payout wallet an endpoint <b>advertises</b> vs what it <b>actually asks for</b> — every listed x402 endpoint, probed nightly, with each wallet's real on-chain settlement record attached.</div>
-  <div class="asof" id="asof">loading…</div>
-</header>
 
-<nav class="topnav">
-  <a href="/">INDEX</a>
-  <a href="/mismatches" class="active">FREE CHECK</a>
-  <a href="/findings">FINDINGS</a>
-  <a href="https://api.merona.io/">API</a>
-</nav>
+<header class="nav"><div class="wrap nav-inner">
+  <a class="brand" href="/">
+    <span class="mark">m<i>.</i></span>
+    <span class="brand-text">
+      <span class="brand-row"><b>merona</b><span>x402 settlement index</span></span>
+    </span>
+  </a>
+  <nav class="links"><a href="/">Home</a><a href="/dashboard">Dashboard</a><a href="/findings">Findings</a><a href="/delivery">Delivery audit</a><a class="active" href="/mismatches">Mismatches</a><a href="/real-seller-index">Real Seller Index</a><a href="https://api.merona.io" rel="noopener">API</a></nav>
+</div></header>
+
+<main>
+<div class="wrap">
+<div class="pagehead">
+  <div class="eyebrow-row"><span class="eyebrow">payTo integrity — free feed</span><span class="badge badge-mint">FREE · NO KEY · NO SIGNUP</span></div>
+  <h1>payTo mismatch feed</h1>
+  <p class="caption">The payout wallet an endpoint <b>advertises</b> vs what it <b>actually asks for</b> — every listed x402 endpoint, probed nightly, with each wallet's real on-chain settlement record attached.</p>
+  <div class="asof" id="asof">loading…</div>
+</div>
 
 <div class="note" id="disclaimer"></div>
 
@@ -87,12 +113,21 @@
 <div class="devrow">
   <div class="k">For agents &amp; builders</div>
   <div>bulk JSON&nbsp;· <a href="/mismatches.json">merona.io/mismatches.json</a></div>
-  <div>one-shot&nbsp;· <a href="/check?q=x402.browserbase.com">merona.io/check?q=</a><span style="color:var(--mute)">wallet or url</span></div>
-  <div>per-wallet trust grades (paid)&nbsp;· <a href="https://api.merona.io">api.merona.io</a></div>
+  <div>one-shot&nbsp;· <a href="/check?q=x402.browserbase.com">merona.io/check?q=</a><span style="color:var(--muted)">wallet or url</span></div>
+  <div>per-wallet trust grades (free)&nbsp;· <a href="https://api.merona.io">api.merona.io</a></div>
 </div>
+</div>
+</main>
 
-<footer id="foot"><a href="/">&larr; merona.io — the x402 settlement index</a></footer>
-</div>
+<footer class="footer"><div class="wrap">
+  <div class="footlinks">
+    <span class="foottag">Scoped, not superset — the raw EIP-3009 firehose overstates dollars ~100×.</span>
+    <a href="https://github.com/jywy78kgrf-create/merona" rel="noopener">Methodology</a><span class="sep">·</span><a href="https://base.easscan.org/address/0x644678AD37833C0d52f0170f1F73A5e62Bc3e6d5" rel="noopener">On-chain anchors</a><span class="sep">·</span><a href="/findings" rel="noopener">Findings</a><span class="sep">·</span><a href="/delivery" rel="noopener">Paid delivery audit</a><span class="sep">·</span><a href="/mismatches.json" rel="noopener">payTo mismatch feed — free</a><span class="sep">·</span><a href="https://smithery.ai/servers/michaelfitz/merona" rel="noopener">MCP on Smithery</a><span class="sep">·</span><a href="/editorial" rel="noopener">Editorial</a><span class="sep">·</span><a href="/privacy" rel="noopener">Privacy</a><span class="sep">·</span><a href="/terms">Terms</a><span class="sep">·</span><a href="mailto:hello@merona.io">Contact</a>
+    <br>On an unattributed chain? <a href="https://github.com/jywy78kgrf-create/merona/blob/main/registrar/SELF-DECLARATION.md" rel="noopener">Declare your relayer key</a> — free · signature-verified · retroactive
+  </div>
+  <div class="footer-assent" style="width:min(1220px,calc(100% - 40px));margin:0 auto 12px;font-size:12.5px;color:var(--muted);line-height:1.55">By using this site, its API, or its MCP server, you agree to the <a href="/terms" style="color:var(--accent);text-decoration:underline">Terms of Service</a> and <a href="/privacy" style="color:var(--accent);text-decoration:underline">Privacy&nbsp;Policy</a>.</div>
+  <div class="footer-inner"><span>merona · x402 settlement index</span><span class="mono">measured, not claimed · verify before acting · <span id="ftAsof">as of snapshot #44, 2026-08-19</span></span></div>
+</div></footer>
 
 <script>
 (function(){
@@ -114,7 +149,7 @@
       +(e.live_paytos||[]).map(p=>'<div class="row"><span class="lab">Live 402 asks</span><span class="addr bad">'+esc(p)+'</span> '+oc((e.live_seen_onchain||{})[p])+'</div>').join('')
       +'<div class="dates">catalog '+esc(e.catalog_date)+' · probe '+esc(e.probe_date)+'</div>'
       +'</div>').join('')
-      :'<div class="entry" style="color:var(--sub)">No catalog-vs-live mismatches in the current window.</div>';
+      :'<div class="entry" style="color:var(--muted)">No catalog-vs-live mismatches in the current window.</div>';
     const rot=d.payto_rotation||[];
     $('n-rot').textContent=(m.counts&&m.counts.payto_rotation||rot.length)+' listings with payout changes on record';
     const show=rot.slice(0,40);
@@ -129,6 +164,24 @@
     $('asof').textContent='';
     $('cvl').innerHTML='<div class="err">Feed not generated yet — first nightly run pending. The raw endpoint is /mismatches.json.</div>';
   });
+})();
+</script>
+<script>
+/* nav: drop the links (and right-side chips) to the merona / x402-index baseline — measured, not guessed */
+(function(){
+function alignNav(){
+  var wb=document.querySelector('.brand-row b'),links=document.querySelector('.links');
+  if(!wb||!links)return;
+  var la=links.querySelector('a'),extra=document.querySelector('.statusrow');
+  if(!la)return;
+  links.style.transform='none';if(extra)extra.style.transform='none';
+  if(getComputedStyle(links).display==='none')return;
+  var d=(wb.getBoundingClientRect().bottom-1)-(la.getBoundingClientRect().bottom-1.5);
+  var dd=Math.max(-18,Math.min(18,d));
+  links.style.transform='translateY('+dd+'px)';if(extra)extra.style.transform='translateY('+dd+'px)';
+}
+alignNav();addEventListener('resize',alignNav);
+if(document.fonts&&document.fonts.ready)document.fonts.ready.then(alignNav);
 })();
 </script>
 </body>

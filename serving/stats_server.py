@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -30,14 +31,83 @@ from storage import open_store                      # noqa: E402
 from daily_snapshot import (build_dashboard_metrics, SNAP_DIR,  # noqa: E402
                             DASHBOARD_METRICS_KEY)
 from index_base import DB_PATH                       # noqa: E402
+import verdict_pages                                 # noqa: E402 (serving/verdict_pages.py)
+import vocabulary                                     # noqa: E402 (serving/vocabulary.py)
 
 PAGE = ROOT / "dashboard" / "index.html"
+MERONA_BASE = os.environ.get("MERONA_PUBLIC_BASE", "https://merona.io")
+
+# Reuse terms + disclaimer carried IN every published data feed, so that when a
+# number is scraped or cited the license and the "not advice" notice travel with
+# it — the data can't leave the site stripped of its terms (the X-Merona-Notice
+# header only rides the HTTP response, not the saved JSON). real-seller-index
+# already carried the license; these constants normalise it across all feeds.
+FEED_LICENSE = "CC BY 4.0 — free to cite and reuse with attribution to merona"
+FEED_TERMS = ("Recorded facts as of a date — informational only, not financial, "
+              "legal, or investment advice; a signal to weigh, not a decision to "
+              "delegate; may be incomplete, delayed, or inaccurate. Verify before "
+              "acting. Use of this data is acceptance of https://merona.io/terms")
 # Refresh at a calm cadence — the index moves daily, not by the second, and the
 # aggregate queries are heavy — so we don't pile load on the DB. The last good
 # result is persisted to disk so a restart (or a busy DB) still serves real
 # numbers immediately instead of blanking to the page's seed values.
 REFRESH = int(os.environ.get("STATS_REFRESH_S", "300"))
 CYCLE_UTC = os.environ.get("CYCLE_UTC", "02:17")
+
+
+def _deployed_version():
+    """The git commit this process is running from — the source of truth for
+    'what is actually deployed on the box'. Computed once at import (the running
+    code can't change without a restart, and a restart re-imports). Lets the
+    morning check compute the deploy gap (origin/dev HEAD vs this) so the
+    operator always knows what's committed-but-not-yet-deployed. Best-effort:
+    'unknown' if git isn't available."""
+    import subprocess
+    out = {"commit": "unknown", "committed_at": None, "subject": None}
+    try:
+        # -c safe.directory: since 2026-09-02 the dashboard runs as x402-web
+        # while the checkout is owned by x402; git refuses "dubious
+        # ownership" otherwise and version.json went "unknown".
+        r = subprocess.run(
+            ["git", "-c", f"safe.directory={ROOT}", "-C", str(ROOT), "show",
+             "-s", "--format=%H%n%cI%n%s", "HEAD"],
+            capture_output=True, text=True, timeout=5)
+        if r.returncode == 0:
+            parts = r.stdout.strip().split("\n", 2)
+            out["commit"] = parts[0]
+            if len(parts) > 1:
+                out["committed_at"] = parts[1]
+            if len(parts) > 2:
+                out["subject"] = parts[2]
+            return out
+    except Exception:
+        pass
+    # no git, or git refused: read .git/HEAD directly — the commit alone is
+    # still the fact the morning deploy-gap check needs
+    try:
+        git_dir = ROOT / ".git"
+        head = (git_dir / "HEAD").read_text().strip()
+        if head.startswith("ref:"):
+            ref = head.split(None, 1)[1]
+            p = git_dir / ref
+            sha = p.read_text().strip() if p.exists() else None
+            if sha is None:
+                for line in (git_dir / "packed-refs").read_text().splitlines():
+                    if line.endswith(" " + ref):
+                        sha = line.split()[0]
+                        break
+        else:
+            sha = head
+        if sha:
+            out["commit"] = sha
+    except Exception:
+        pass
+    return out
+
+
+_DEPLOYED = _deployed_version()
+_STARTED_AT = __import__("datetime").datetime.now(
+    __import__("datetime").timezone.utc).isoformat()
 CACHE = ROOT / "serving" / ".stats_cache.json"
 _state = {"data": None, "err": None, "ts": 0}
 
@@ -127,7 +197,12 @@ _USE_LOCK = threading.Lock()
 _USE = {"days": None, "dirty": False, "warned": False}
 
 
+_HEAD_TLS = threading.local()    # set while a HEAD is being served (L2)
+
+
 def _use_bump(route: str) -> None:
+    if getattr(_HEAD_TLS, "active", False):
+        return                   # a HEAD from an uptime monitor is not usage
     try:
         with _USE_LOCK:
             if _USE["days"] is None:
@@ -298,18 +373,59 @@ def _page_bytes():
         return b"dashboard/index.html not found"
 
 
+
+# M3 (2026-09-02 red-team): with EDGE_CF=1, CF-Connecting-IP was trusted for
+# ANY loopback-forwarded request — a direct-to-origin client could rotate it
+# and exhaust nothing. Caddy appends the REAL peer as the last XFF entry, so
+# the header is honoured only when that peer sits inside the Cloudflare
+# ranges (CF_RANGES_FILE, written by deploy/firewall.sh --cf-only). No file →
+# no CF trust (fall back to the real peer), never the other way round.
+CF_RANGES_FILE = os.environ.get("CF_RANGES_FILE", "/etc/x402-cf-ranges.txt")
+_CF_NETS: dict = {"loaded": False, "nets": []}
+
+
+def _cf_nets():
+    if not _CF_NETS["loaded"]:
+        _CF_NETS["loaded"] = True
+        try:
+            import ipaddress
+            nets = []
+            for ln in open(CF_RANGES_FILE).read().split():
+                try:
+                    nets.append(ipaddress.ip_network(ln.strip(), strict=False))
+                except ValueError:
+                    pass
+            _CF_NETS["nets"] = nets
+        except Exception:
+            _CF_NETS["nets"] = []
+    return _CF_NETS["nets"]
+
+
+def _peer_is_cloudflare(addr: str) -> bool:
+    try:
+        import ipaddress
+        ip = ipaddress.ip_address(addr.strip())
+    except Exception:
+        return False
+    return any(ip in n for n in _cf_nets())
+
+
+def _forwarded_client(headers, peer: str) -> str:
+    """Client IP behind the trusted local proxy: CF-Connecting-IP only when
+    EDGE_CF is on AND the real peer (rightmost XFF hop) is a Cloudflare
+    address; otherwise that rightmost hop; otherwise the socket peer."""
+    xff = headers.get("X-Forwarded-For")
+    real = xff.split(",")[-1].strip()[:45] if xff else peer
+    if EDGE_CF:
+        cf = headers.get("CF-Connecting-IP")
+        if cf and _peer_is_cloudflare(real):
+            return cf.strip()[:45]
+    return real
+
 def _client_ip(handler):
     peer = handler.client_address[0]
     if TRUST_PROXY and peer in ("127.0.0.1", "::1"):
-        if EDGE_CF:
-            cf = handler.headers.get("CF-Connecting-IP")
-            if cf:
-                return cf.strip()[:45]
-        xff = handler.headers.get("X-Forwarded-For")
-        if xff:
-            # Caddy APPENDS the real peer as the LAST xff entry; earlier
-            # entries are client-supplied and spoofable — trust the rightmost.
-            return xff.split(",")[-1].strip()[:45]
+        return _forwarded_client(handler.headers, peer)
     return peer
 
 
@@ -345,6 +461,33 @@ def _db_metrics(store):
     return build_dashboard_metrics(store)
 
 
+def _pulse_age_seconds():
+    """Seconds since the newest per-chain live-pulse tick, or None when the
+    pulse file is absent/unparseable on this host."""
+    try:
+        lp = ROOT / "serving" / "live_pulse.json"
+        if not lp.exists():
+            return None
+        data = json.loads(lp.read_text())
+        newest = None
+        for v in data.values():
+            if isinstance(v, dict) and v.get("updated"):
+                try:
+                    t = datetime.fromisoformat(
+                        str(v["updated"]).replace("Z", "+00:00"))
+                    if t.tzinfo is None:
+                        t = t.replace(tzinfo=timezone.utc)
+                    ts = t.timestamp()
+                    newest = ts if newest is None else max(newest, ts)
+                except Exception:
+                    pass
+        if newest is None:
+            return None
+        return max(0, int(datetime.now(timezone.utc).timestamp() - newest))
+    except Exception:
+        return None
+
+
 def compute():
     store = open_store(url=DB_URL_RO, init_schema=False)
     try:
@@ -356,8 +499,17 @@ def compute():
         # date then reverted to the short string.
         since = m.get("since", {})
 
-        dates = sorted(p.name for p in SNAP_DIR.iterdir() if p.is_dir()) if SNAP_DIR.exists() else []
+        # snapshot identity for the homepage ("snapshot #N (date)"): the COUNT
+        # of COMPLETED snapshots — dirs carrying snapshot_meta.json, the
+        # completion marker daily_snapshot writes last. A missed night must
+        # never inflate the number, and neither may a FAILED one: 2026-08-22's
+        # disk-full run left a truncated CSV in a meta-less dir, and counting
+        # bare dirs published it as snapshot #47.
+        dates = sorted(p.name for p in SNAP_DIR.iterdir()
+                       if p.is_dir() and (p / "snapshot_meta.json").exists()
+                       ) if SNAP_DIR.exists() else []
         last = dates[-1] if dates else None
+        snapshots = {"count": len(dates), "latest": last}
         fresh = True
         if last:
             try:
@@ -370,11 +522,40 @@ def compute():
 
         enr_ok = all(chains[c]["enriched"] > 0.9 for c in chains
                      if chains[c].get("scopable") and "settlements" in chains[c])
-        health = {"database": "good", "rpc": "good",
+        # database light = the metrics blob the site is actually serving is
+        # recent (the nightly wrote it within 36h). rpc light = the live-pulse
+        # tick (which reads the chain RPCs) is recent. Both used to be the
+        # literal string "good" — a dead light, not a measurement.
+        db_light = "warn"
+        try:
+            _ma = m.get("generated_at")
+            if _ma:
+                _t = datetime.fromisoformat(str(_ma).replace("Z", "+00:00"))
+                if _t.tzinfo is None:
+                    _t = _t.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) - _t <= timedelta(hours=36):
+                    db_light = "good"
+        except Exception:
+            db_light = "warn"
+        _pa = _pulse_age_seconds()
+        rpc_light = ("unknown" if _pa is None
+                     else ("good" if _pa <= 3 * 3600 else "warn"))
+        health = {"database": db_light, "rpc": rpc_light,
                   "enrichment": "good" if enr_ok else "warn",
                   "indexer": "good" if fresh else "warn",
                   "timer": "good" if fresh else "warn",
                   "db_size": m.get("db_size")}
+        # Box disk, self-reported. The morning IT agent audits outside-in
+        # (no SSH) and had NO way to see the disk — which is how the box hit
+        # 100% on 2026-08-22 and truncated a snapshot while IT called the
+        # morning green. This server runs ON the box, so it publishes the one
+        # number nobody could watch. IT reds at >=92%, yellows at >=85%.
+        try:
+            _du = shutil.disk_usage("/")
+            health["box_disk_pct"] = round(_du.used / _du.total * 100, 1)
+            health["box_disk_free_gb"] = round(_du.free / 1e9, 1)
+        except Exception:
+            pass
         # exact archive counts recorded by analytics/verify_shards.sh — the
         # dashboard's historical-ledger line renders these when present and
         # falls back to its static (anchored) numbers when absent
@@ -395,9 +576,31 @@ def compute():
                 tempo = json.loads(tp.read_text())
         except Exception:
             tempo = None
+        # In-band basis labels for the raw-vs-scoped split. A chain merona
+        # can't scope yet publishes ONLY superset_* fields — the raw EIP-3009
+        # transfer superset, which dwarfs scoped x402 volume (Arbitrum's raw
+        # superset is ~$2.4B against a ~$1.9M scoped total). Without a label
+        # in the JSON itself, an outside reader — or our own marketing agent,
+        # which is how this was caught on 2026-08-21 — mistakes superset for
+        # chain volume and the figures read as corrupted. Label every row so
+        # the number can never travel without its meaning.
+        for _ch, _row in chains.items():
+            if not isinstance(_row, dict) or _row.get("unavailable"):
+                continue
+            if "volume_usd" in _row:
+                _row.setdefault("basis", "x402_scoped")
+            elif "superset_volume_usd" in _row:
+                _row.setdefault("basis", "eip3009_superset_raw")
+                _row.setdefault("note", "raw EIP-3009 transfer superset — "
+                                "not x402-scoped; excluded from all totals")
         return {"generated_at": datetime.now(timezone.utc).isoformat(),
                 "metrics_at": m.get("generated_at"),
-                "chains": chains, "since": since,
+                "chains": chains,
+                "chains_note": "rows with basis=eip3009_superset_raw are the "
+                               "raw transfer superset for chains merona does "
+                               "not yet scope to x402; totals sum scoped "
+                               "chains only",
+                "since": since, "snapshots": snapshots,
                 "totals": m.get("totals", {}),
                 "instr": m.get("instr") or {},
                 # Real Seller Index — the nightly precompute's per-chain tier
@@ -408,7 +611,8 @@ def compute():
                 # the section on a missing key.
                 "seller_index": m.get("seller_index"),
                 "ledger": ledger, "tempo": tempo,
-                "cycle": cycle, "health": health}
+                "cycle": cycle, "health": health,
+                "license": FEED_LICENSE, "terms": FEED_TERMS}
     finally:
         store.close()
 
@@ -481,7 +685,8 @@ def build_seller_index_feed(stats: dict) -> dict | None:
         # here, same discipline compute() uses for the blob itself.
         "chains": {ch: {"tiers": t} for ch, t in tiers_by_chain.items()},
         "citation": citation,
-        "license": "CC BY 4.0 — free to cite and reuse with attribution to merona",
+        "license": FEED_LICENSE,
+        "terms": FEED_TERMS,
         "links": {
             "page": "https://merona.io/real-seller-index",
             "methodology": "https://merona.io/real-seller-index#method",
@@ -501,6 +706,132 @@ def build_seller_index_feed(stats: dict) -> dict | None:
 # connection) is the backstop so a query that still goes wide is cancelled
 # fast instead of hanging.
 REGISTRY = ROOT / "data" / "indexer" / "relayer_registry.json"
+
+
+def _status_payload():
+    """Self-audit metrics for the public /status page. Every field is read from
+    a real source on this host, or reported null with a note — this function
+    NEVER fabricates a number (that would be the exact opposite of the page's
+    point). Fields: paid-probe spend + count (attest/payprobe receipts ledger),
+    completed nightly snapshots (a missed night shows as a gap), live-pulse age,
+    root-disk headroom (the 2026-08-22 incident metric), and privacy-safe free-
+    endpoint usage."""
+    import shutil
+    now = time.time()
+    out = {"generated": int(now), "fields": {}}
+
+    def _f(name, value, unit=None, note=None):
+        out["fields"][name] = {"value": value, "unit": unit, "note": note}
+
+    # paid delivery probes: sum amount_base_units on paid rows (see attest/payprobe.py)
+    try:
+        led = ROOT / "data" / "indexer" / "payprobe" / "receipts.jsonl"
+        if led.exists():
+            paid_units, paid_n, last_ts = 0, 0, None
+            for line in led.read_text().splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                if row.get("paid"):
+                    paid_units += int(row.get("amount_base_units") or 0)
+                    paid_n += 1
+                    if row.get("ts"):
+                        last_ts = row.get("ts")
+            _f("probe_spend_usdc", round(paid_units / 1_000_000, 4), "USDC",
+               "settled paid delivery probes, all-time, from the receipts ledger")
+            _f("probes_paid", paid_n, "count",
+               ("last %s" % last_ts) if last_ts else None)
+        else:
+            _f("probe_spend_usdc", None, "USDC", "no receipts ledger on this host")
+            _f("probes_paid", None, "count", None)
+    except Exception:
+        _f("probe_spend_usdc", None, "USDC", "unavailable")
+        _f("probes_paid", None, "count", "unavailable")
+
+    # completed nightly snapshots (same completion marker the homepage counts)
+    try:
+        dates = sorted(p.name for p in SNAP_DIR.iterdir()
+                       if p.is_dir() and (p / "snapshot_meta.json").exists()
+                       ) if SNAP_DIR.exists() else []
+        _f("snapshots_completed", len(dates), "count",
+           ("latest %s" % dates[-1]) if dates else "none yet")
+    except Exception:
+        _f("snapshots_completed", None, "count", "unavailable")
+
+    # live-pulse freshness — per-chain "updated" ISO timestamps (base/polygon)
+    try:
+        lp = ROOT / "serving" / "live_pulse.json"
+        if lp.exists():
+            data = json.loads(lp.read_text())
+            from datetime import datetime
+            newest = None
+            for v in data.values():
+                if isinstance(v, dict) and v.get("updated"):
+                    try:
+                        t = datetime.fromisoformat(v["updated"]).timestamp()
+                        newest = t if newest is None else max(newest, t)
+                    except Exception:
+                        pass
+            age = int(now - newest) if newest is not None else None
+            _f("pulse_age_seconds", age, "s",
+               "since the most recent per-chain live-pulse tick" if age is not None
+               else "pulse file present, no parseable timestamp")
+        else:
+            _f("pulse_age_seconds", None, "s", "no pulse file on this host")
+    except Exception:
+        _f("pulse_age_seconds", None, "s", "unavailable")
+
+    # root disk headroom — a full disk truncated snapshot #47 on 2026-08-22
+    try:
+        du = shutil.disk_usage("/")
+        _f("disk_used_pct", round(du.used / du.total * 100, 1), "%",
+           "root filesystem; a full disk truncated a snapshot on 2026-08-22")
+    except Exception:
+        _f("disk_used_pct", None, "%", "unavailable")
+
+    # privacy-safe free-endpoint usage counters
+    try:
+        fu = ROOT / "serving" / "free_usage.json"
+        if fu.exists():
+            _f("free_usage", json.loads(fu.read_text()), None,
+               "privacy-safe counts of free-endpoint hits")
+        else:
+            _f("free_usage", None, None, "no usage counters on this host")
+    except Exception:
+        _f("free_usage", None, None, "unavailable")
+
+    return out
+
+
+# --- verdict permalinks: cached group-by-wallet over the delivery audit ------
+_DELIV_PATH = ROOT / "serving" / "delivery_audit.json"
+_deliv_cache: dict = {"mtime": None, "groups": None, "as_of": None}
+
+
+def _delivery_groups():
+    """(groups, as_of) from serving/delivery_audit.json, cached by mtime.
+    (None, None) when the audit is absent/unreadable — routes then 404/503
+    instead of inventing pages. Never fabricates."""
+    try:
+        st = _DELIV_PATH.stat()
+    except OSError:
+        return None, None
+    if _deliv_cache["mtime"] != st.st_mtime:
+        try:
+            audit = json.loads(_DELIV_PATH.read_text())
+        except Exception:
+            return None, None
+        as_of = str(audit.get("generated_at") or "")[:10] or "unknown"
+        _deliv_cache.update(mtime=st.st_mtime,
+                            groups=verdict_pages.group_by_wallet(audit),
+                            as_of=as_of)
+    return _deliv_cache["groups"], _deliv_cache["as_of"]
+
+
 PROBE_CHAINS = ("base", "polygon", "solana", "avalanche", "optimism", "arbitrum")
 _probe = {"store": None, "lock": threading.Lock(), "registry": None}
 
@@ -610,6 +941,96 @@ def _fac_totals(s):
     return data
 
 
+def _tempo_bundle():
+    """Combined Tempo index payload for the /tempo page — band + headline +
+    overview + extras + recent daily series, read from tempo/results/ (the
+    box-written outputs of tempo/analyze_tempo.py + tempo/band.py). Cached by
+    the newest file mtime, so a fresh box run shows without a restart. Any
+    missing file becomes null, never a fabricated section. Presentation-separate
+    from the x402 index by design (tempo/BRIEF.md QUARANTINE RULE): different
+    methodology, never summed with the x402 figures."""
+    base = ROOT / "tempo" / "results"
+    files = {"band": "band.json", "headline": "headline.json",
+             "overview": "overview.json", "extras": "tempo_extras.json",
+             "daily": "daily_active_agents.json"}
+    try:
+        mtime = max((base / f).stat().st_mtime
+                    for f in files.values() if (base / f).exists())
+    except ValueError:
+        mtime = 0.0
+    cached = _probe.get("tempo_bundle")
+    if cached and cached[0] == mtime:
+        return cached[1]
+    out = {}
+    for key, fn in files.items():
+        try:
+            out[key] = json.loads((base / fn).read_text())
+        except Exception:
+            out[key] = None
+    # keep the payload light: only the most recent stretch of the daily series
+    if isinstance(out.get("daily"), list):
+        out["daily"] = out["daily"][-180:]
+    _probe["tempo_bundle"] = (mtime, out)
+    return out
+
+
+def _leaderboard_payload():
+    """The wash-adjusted facilitator leaderboard, aggregated from the nightly
+    'facilitator_leaderboard' meta (indexer/wash.py build_facilitator_board).
+    Each facilitator's clean volume is summed across chains, ranked by clean
+    volume, with clean_ratio = clean / x402-scoped. Cached 15 min in-process.
+    Returns an empty facilitators list (never a fabricated one) if the nightly
+    hasn't produced the meta yet."""
+    now = time.monotonic()
+    cached = _probe.get("leaderboard")
+    if cached and now - cached[0] < 900:
+        return cached[1]
+    out = {"as_of": None, "method_version": None, "regime": None,
+           "chains": [], "facilitators": [],
+           "license": FEED_LICENSE, "terms": FEED_TERMS,
+           "note": ("Ranked by CLEAN (wash-adjusted) settlement volume: "
+                    "flagged sellers, single-payer concentration, and self-pay "
+                    "removed. clean_ratio = clean / x402-scoped. Recorded facts "
+                    "as of the date, recomputable from public data. A "
+                    "measurement of who moves real settlement, not a "
+                    "recommendation or a warning about anyone.")}
+    try:
+        # Under the probe lock: the shared connection's error path in probe()
+        # closes and nulls it, and unlocked lazy-init can race a duplicate
+        # connection (2026-08-27 review). Behind a 15-min cache, contention
+        # is negligible; correctness isn't.
+        with _probe["lock"]:
+            s = _probe_store()
+            raw = s.get_meta("facilitator_leaderboard")   # wash.FACILITATOR_BOARD_KEY
+        meta = (json.loads(raw) if isinstance(raw, str) else raw) if raw else None
+        if meta:
+            rows = []
+            for name, chains in (meta.get("by_facilitator") or {}).items():
+                cv = round(sum(c.get("clean_volume_usd", 0)
+                               for c in chains.values()), 2)
+                cn = sum(c.get("clean_settlements", 0) for c in chains.values())
+                sv = round(sum(c.get("scoped_volume_usd", 0)
+                               for c in chains.values()), 2)
+                sn = sum(c.get("scoped_settlements", 0) for c in chains.values())
+                rows.append({
+                    "facilitator": name,
+                    "clean_volume_usd": cv, "clean_settlements": cn,
+                    "scoped_volume_usd": sv, "scoped_settlements": sn,
+                    "clean_ratio": (round(cv / sv, 4) if sv > 0 else None),
+                    "by_chain": chains})
+            rows.sort(key=lambda r: (r["clean_volume_usd"],
+                                     r["clean_settlements"]), reverse=True)
+            out.update({"as_of": meta.get("date"),
+                        "method_version": meta.get("method_version"),
+                        "regime": meta.get("regime"),
+                        "chains": meta.get("chains") or [],
+                        "facilitators": rows})
+    except Exception:
+        pass
+    _probe["leaderboard"] = (now, out)
+    return out
+
+
 def _facilitator_rows(s, addr):
     out = []
     by_addr = _fac_totals(s).get("by_address") or {}
@@ -668,7 +1089,12 @@ def _domain_rows(s, q):
     d = s.db.execute("SELECT MAX(measured_date) FROM endpoint_liveness").fetchone()[0]
     if not d:
         return out
-    like = f"%{q}%"
+    # L3: q is a user string; LIKE metacharacters must be literal so `%%%`
+    # can't force a full scan per call (the probe path is serialised behind
+    # one lock). ESCAPE '\\' is stated explicitly: SQLite has NO default
+    # escape character, Postgres does — the same pattern must mean the same.
+    like = "%" + (q.replace("\\", "\\\\").replace("%", "\\%")
+                  .replace("_", "\\_")) + "%"
     # per-origin reliability grades (latest scoring day), joined onto matches
     grades = {}
     try:
@@ -683,7 +1109,7 @@ def _domain_rows(s, q):
     from urllib.parse import urlparse as _up
     for url, status, lat, v402, wallet in s.db.execute(s.q(
             "SELECT endpoint_url, http_status, latency_ms, valid_402, seller_wallet "
-            "FROM endpoint_liveness WHERE measured_date=? AND endpoint_url LIKE ? "
+            "FROM endpoint_liveness WHERE measured_date=? AND endpoint_url LIKE ? ESCAPE '\\' "
             "LIMIT 4"), (d, like)).fetchall():
         state = ("live" if status else "unreachable") + (f" · {status}" if status else "")
         p = _up(url)
@@ -699,7 +1125,7 @@ def _domain_rows(s, q):
     if di:
         for dom, created, issuer, cage in s.db.execute(s.q(
                 "SELECT domain, whois_created, cert_issuer, cert_age_days "
-                "FROM domain_intel WHERE measured_date=? AND domain LIKE ? LIMIT 3"),
+                "FROM domain_intel WHERE measured_date=? AND domain LIKE ? ESCAPE '\\' LIMIT 3"),
                 (di, like)).fetchall():
             age = ""
             try:
@@ -809,6 +1235,29 @@ def refresher():
         time.sleep(REFRESH)
 
 
+# Under serving/, NOT data/: the unit runs ProtectSystem=strict with
+# ReadWritePaths limited to serving/ (deliberately — the web server holds no
+# pen over data/). The original data/ path made every production signup fail
+# with EROFS → 503 (2026-08-27 review); serving/ is the one place this
+# process can legitimately write.
+_WAITLIST_PATH = ROOT / "serving" / "fleet_waitlist.jsonl"
+_WAITLIST_RL = _Bucket(6, 3)  # opt-in demand-sizing form; light bucket
+
+
+def _append_waitlist(rec: dict) -> bool:
+    """Append one opt-in fleet-waitlist record (PII the user volunteered) to a
+    local JSONL. Returns False on any I/O failure — the caller then tells the
+    user to email instead, never loses the intent silently."""
+    try:
+        _WAITLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(_WAITLIST_PATH, "a") as fh:
+            fh.write(json.dumps(rec) + "\n")
+        return True
+    except Exception as e:
+        print(f"[stats] waitlist append failed: {e}", file=sys.stderr, flush=True)
+        return False
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "merona-stats/1.0"
     sys_version = ""                              # don't advertise the Python version
@@ -821,6 +1270,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
+        # Machine-readable notice on every surface (browser, API, MCP relay).
+        # This is the API-side analogue of the sitewide "by using this you agree"
+        # assent line: conspicuous notice + a use-is-acceptance statement, plus the
+        # point-of-consumption disclaimer stack (see ops/legal-exposure-review.md §A).
+        self.send_header("X-Merona-Terms", MERONA_BASE + "/terms")
+        self.send_header(
+            "X-Merona-Notice",
+            "Informational only; recorded facts as of a date, not advice; "
+            "a signal to weigh, not a decision to delegate; may be incomplete, "
+            "delayed, or inaccurate. Use of this data is acceptance of the Terms.")
         body = body or b""
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -850,6 +1309,82 @@ class Handler(BaseHTTPRequestHandler):
                 # never echo _state["err"] (raw backend/DB text) to clients (audit LB-5)
                 self._send(503, json.dumps({"error": "warming up"}).encode(),
                            "application/json")
+        elif path == "/version.json":
+            # What code the live box is actually running — the deploy source of
+            # truth. The morning IT check fetches this and diffs it against the
+            # dev branch HEAD to tell the operator what's committed-but-not-yet-
+            # deployed, so the box can never silently drift behind.
+            self._send(200, json.dumps({
+                **_DEPLOYED,
+                "started_at": _STARTED_AT,
+                # no hardcoded branch fallback: after a branch rename/merge a
+                # box without MERONA_BRANCH set would MISREPORT its branch to
+                # the morning deploy-gap check — "unknown" is honest and the
+                # check can flag it instead of silently diffing the wrong ref
+                "branch": os.environ.get("MERONA_BRANCH", "unknown"),
+            }).encode(), "application/json", cache="no-store")
+        elif path == "/status.json":
+            # Self-audit metrics for the public /status page — read live from
+            # real host sources, or null-with-note; never fabricated.
+            try:
+                self._send(200, json.dumps(_status_payload()).encode(),
+                           "application/json", cache="public, max-age=120")
+            except Exception:
+                self._send(503, json.dumps(
+                    {"error": "status unavailable"}).encode(), "application/json")
+        elif path == "/standard":
+            # the open delivery-outcome vocabulary (versioned spec, HTML)
+            self._send(200, vocabulary.render_standard_page().encode(),
+                       "text/html; charset=utf-8", cache="public, max-age=3600")
+        elif path == "/standard.json":
+            self._send(200, json.dumps(vocabulary.standard_json()).encode(),
+                       "application/json", cache="public, max-age=3600")
+        elif path == "/verdicts":
+            # citable index of per-seller delivery verdicts (one per paid wallet)
+            groups, as_of = _delivery_groups()
+            if groups:
+                self._send(200, verdict_pages.render_index(groups, as_of).encode(),
+                           "text/html; charset=utf-8", cache="public, max-age=1800")
+            else:
+                self._send(503, b"verdict index not available yet", "text/plain")
+        elif path == "/sitemap.xml":
+            groups, _ = _delivery_groups()
+            wallets = sorted(groups) if groups else []
+            xml = verdict_pages.render_sitemap(
+                wallets, MERONA_BASE,
+                ["/", "/verdicts", "/delivery", "/findings", "/real-seller-index",
+                 "/accountability", "/whats-free", "/status", "/terms", "/privacy",
+                 "/accessibility"])
+            self._send(200, xml.encode(), "application/xml",
+                       cache="public, max-age=3600")
+        elif path.startswith("/v/"):
+            # verdict permalink: /v/<wallet> (html) or /v/<wallet>/card.svg (OG)
+            rest = path[len("/v/"):]
+            is_card = rest.endswith("/card.svg")
+            wallet = (rest[:-len("/card.svg")] if is_card else rest).lower()
+            if not _HEX_ADDR.match(wallet):
+                return self._send(404, b"not found", "text/plain")
+            groups, as_of = _delivery_groups()
+            g = groups.get(wallet) if groups else None
+            if not g:
+                return self._send(
+                    404, b"no settled paid probe on record for this wallet",
+                    "text/plain")
+            if is_card:
+                self._send(200, verdict_pages.render_card_svg(wallet, g).encode(),
+                           "image/svg+xml; charset=utf-8", cache="public, max-age=3600")
+            else:
+                self._send(200, verdict_pages.render_permalink(
+                    wallet, g, as_of, MERONA_BASE).encode(),
+                    "text/html; charset=utf-8", cache="public, max-age=1800")
+        elif path == "/.well-known/security.txt":
+            try:
+                body = (ROOT / "dashboard" / ".well-known" /
+                        "security.txt").read_bytes()
+                self._send(200, body, "text/plain; charset=utf-8",
+                           cache="public, max-age=3600")
+            except Exception:
+                self._send(404, b"not found", "text/plain")
         elif path == "/real-seller-index.json":
             # The citable machine feed for the Real Seller Index page — built
             # from the same cached blob /stats.json serves (no extra DB
@@ -880,6 +1415,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(404, json.dumps(
                     {"error": "no delivery audit published yet"}).encode(),
                     "application/json")
+        elif path == "/leaderboard.json":
+            # The wash-adjusted facilitator leaderboard: a per-facilitator
+            # decomposition of the clean number (indexer/wash.py
+            # build_facilitator_board, meta 'facilitator_leaderboard'). Cached
+            # 15 min in-process; short CDN TTL so a fresh nightly shows quickly.
+            self._send(200, json.dumps(_leaderboard_payload()).encode(),
+                       "application/json", cache="public, max-age=300")
         elif path == "/mismatches":
             # human-readable viewer for the free feed (renders /mismatches.json
             # client-side) — the dashboard's floating card lands here
@@ -916,7 +1458,10 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self._send(503, b"feed unavailable", "text/plain")
         elif path in ("/privacy", "/editorial", "/findings",
-                      "/real-seller-index", "/delivery"):
+                      "/real-seller-index", "/delivery", "/dashboard", "/terms",
+                      "/accountability", "/whats-free", "/status", "/fleet",
+                      "/digest", "/leaderboard", "/tempo", "/agents",
+                      "/accessibility"):
             # Static pages. Named from a fixed whitelist, never from the
             # request path — the mapping is the only thing that can reach disk.
             try:
@@ -924,12 +1469,47 @@ class Handler(BaseHTTPRequestHandler):
                         "/editorial": "editorial.html",
                         "/findings": "findings.html",
                         "/real-seller-index": "real-seller-index.html",
-                        "/delivery": "delivery.html"}[path]
+                        "/delivery": "delivery.html",
+                        # the full data observatory (the original dashboard,
+                        # kept whole when the porcelain homepage replaced /)
+                        "/dashboard": "dashboard.html",
+                        "/terms": "terms.html",
+                        "/accountability": "accountability.html",
+                        "/whats-free": "whats-free.html",
+                        "/status": "status.html",
+                        "/fleet": "fleet.html",
+                        "/digest": "digest.html",
+                        "/leaderboard": "leaderboard.html",
+                        "/tempo": "tempo.html",
+                        "/agents": "agents.html",
+                        "/accessibility": "accessibility.html"}[path]
                 body = (ROOT / "dashboard" / name).read_bytes()
                 self._send(200, body, "text/html; charset=utf-8",
                            cache="public, max-age=3600")
             except Exception:
                 self._send(404, b"not found", "text/plain")
+        elif path == "/tempo.json":
+            # The Tempo band (tempo/band.py) — measured on demand, not
+            # nightly. Static read of the last published bracket; the file
+            # carries its own window/provenance, and the dashboard labels it
+            # measured-on-demand. 404, never a fabricated band, when absent.
+            try:
+                body = (ROOT / "tempo" / "results" / "band.json").read_bytes()
+                self._send(200, body, "application/json",
+                           cache="public, max-age=3600")
+            except OSError:
+                self._send(404, json.dumps(
+                    {"error": "no tempo band published yet"}).encode(),
+                    "application/json")
+        elif path == "/tempo/index.json":
+            # Combined Tempo index payload for the /tempo page: band + headline
+            # + overview + extras + recent daily series (tempo/results/,
+            # box-written by the Tempo runbook). Presentation-SEPARATE from the
+            # x402 figures — different methodology (all stablecoin settlement on
+            # a payments chain, not facilitator-scoped agentic commerce). Empty
+            # sections, never fabricated, when a result file is absent.
+            self._send(200, json.dumps(_tempo_bundle()).encode(),
+                       "application/json", cache="public, max-age=1800")
         elif path == "/live.json":
             # live settlement pulse (indexer/live_pulse.py, ~10-min timer):
             # measured deltas since the nightly anchor. Short TTL — this file
@@ -1001,7 +1581,58 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, b"not found", "text/plain")
 
-    do_HEAD = do_GET          # uptime monitors probe with HEAD
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        if path != "/v1/fleet-waitlist":
+            return self._send(404, json.dumps({"error": "not found"}).encode(),
+                              "application/json")
+        if not _WAITLIST_RL.take(_client_ip(self)):
+            return self._send(429, json.dumps({"error": "rate limited"}).encode(),
+                              "application/json")
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 8192:
+            return self._send(400, json.dumps(
+                {"error": "empty or oversized body"}).encode(), "application/json")
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(body, dict):
+                raise ValueError
+        except Exception:
+            return self._send(400, json.dumps(
+                {"error": "expected a JSON object"}).encode(), "application/json")
+        email = str(body.get("email") or "").strip()
+        if "@" not in email[1:] or " " in email or len(email) > 254:
+            return self._send(400, json.dumps(
+                {"error": "a valid email is required"}).encode(), "application/json")
+        from datetime import datetime, timezone
+        rec = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "email": email[:254],
+            "org": str(body.get("org") or "")[:200],
+            "volume": str(body.get("volume") or "")[:60],
+            "use_case": str(body.get("use_case") or "")[:1000],
+        }
+        if _append_waitlist(rec):
+            self._send(200, json.dumps({
+                "ok": True,
+                "message": "You're on the fleet waitlist — we'll email you when the lane opens.",
+            }).encode(), "application/json")
+        else:
+            self._send(503, json.dumps({
+                "error": "couldn't record right now — email hello@merona.io",
+            }).encode(), "application/json")
+
+    def do_HEAD(self):       # noqa: N802
+        # uptime monitors probe with HEAD — served like GET, never counted
+        # as usage (L2)
+        _HEAD_TLS.active = True
+        try:
+            return self.do_GET()
+        finally:
+            _HEAD_TLS.active = False
 
     def log_message(self, *a):
         pass

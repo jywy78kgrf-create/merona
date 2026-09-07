@@ -21,7 +21,19 @@ Setup (once, on the box — full runbook in attest/README.md):
   4. the nightly picks it up automatically once the key file exists
 
 Usage:
-  anchor_attest.py [--dry-run] [--date YYYY-MM-DD]
+  anchor_attest.py [--dry-run] [--date YYYY-MM-DD] [--all] [--verify]
+
+  --all     lift ATTEST_MAX_PER_RUN for one run (drain a backlog by hand)
+  --verify  re-hash every anchored day and report DRIFT (an anchored file
+            changed after its anchor), ADDENDUM (files added later — the
+            anchored files themselves are intact) or MISSING; writes
+            data/indexer/attest/anchor_drift.json. Never sends a tx.
+
+M10 (2026-09-02 red-team): anchors used to be write-once with nothing ever
+checking that the anchored bytes still matched — a later in-place edit of an
+anchored day silently invalidated the public proof. Each ledger row now
+carries the per-file manifest (files_sha256) so a verifier can tell an edit
+from an addendum, and the nightly runs --verify after anchoring.
 
 Env: X402_ATTEST_KEY_FILE (default /etc/x402-attest.key), X402_BASE_RPC,
      ATTEST_MAX_PER_RUN (default 3), ATTEST_MAX_FEE_GWEI (default 0.5).
@@ -54,24 +66,36 @@ MAX_PER_RUN = int(os.environ.get("ATTEST_MAX_PER_RUN", "3"))
 MAX_FEE_GWEI = float(os.environ.get("ATTEST_MAX_FEE_GWEI", "0.5"))
 
 
-def combined_sha(day_dir: Path) -> str | None:
-    """The snapshot day's combined hash — the EXACT algorithm anchor.sh uses
-    (sorted "name:sha256" concatenation), so the on-chain value equals the
-    git-anchored value and either ledger verifies the other."""
+DRIFT_REPORT = ROOT / "data" / "indexer" / "attest" / "anchor_drift.json"
+
+
+def file_manifest(day_dir: Path) -> dict:
+    """{filename: sha256} for every regular file in the day dir."""
     files = {}
+    if not day_dir.is_dir():
+        return files
     for p in sorted(day_dir.iterdir()):
         if p.is_file():
             files[p.name] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return files
+
+
+def combined_from_manifest(files: dict) -> str | None:
     if not files:
         return None
     return hashlib.sha256(
         "".join(f"{n}:{h}" for n, h in sorted(files.items())).encode()).hexdigest()
 
 
-def attested_dates() -> set[str]:
-    """Days with a live (non-revoked) anchor. A revoked anchor's day becomes
-    attestable again — revocation is a correction, and the corrected value
-    should go back on-chain the next night."""
+def combined_sha(day_dir: Path) -> str | None:
+    """The snapshot day's combined hash — the EXACT algorithm anchor.sh uses
+    (sorted "name:sha256" concatenation), so the on-chain value equals the
+    git-anchored value and either ledger verifies the other."""
+    return combined_from_manifest(file_manifest(day_dir))
+
+
+def live_anchors() -> list[dict]:
+    """Non-revoked snapshot_anchor rows, newest last."""
     anchors, revoked = [], set()
     if LEDGER.exists():
         for line in LEDGER.read_text().splitlines():
@@ -83,8 +107,62 @@ def attested_dates() -> set[str]:
                 anchors.append(row)
             elif row.get("type") == "revocation":
                 revoked.add(row.get("attestation_uid"))
-    return {r["snapshot_date"] for r in anchors
-            if r.get("attestation_uid") not in revoked}
+    return [r for r in anchors if r.get("attestation_uid") not in revoked]
+
+
+def verify_anchors(snap_dir: Path = None) -> dict:
+    """Re-hash every live-anchored day against its anchor. Per day:
+      ok        combined hash matches the anchor
+      addendum  anchored files (per the row's manifest) are all intact, but
+                files were added after anchoring — combined differs, proof
+                of the anchored files still holds; the new files are simply
+                not covered by it
+      drift     an anchored file changed or was removed — the public anchor
+                no longer proves this dir; revoke + re-anchor (attest/revoke.py)
+      unknown   row has no manifest (pre-M10) and combined differs — cannot
+                tell edit from addendum
+      missing   the day dir is gone
+    Returns the report dict (also written to DRIFT_REPORT)."""
+    snap_dir = snap_dir or SNAP_DIR
+    report = {"checked_at": datetime.now(timezone.utc).isoformat(),
+              "days": {}, "counts": {}}
+    for row in live_anchors():
+        day = row.get("snapshot_date")
+        if not day:
+            continue
+        now = file_manifest(snap_dir / day)
+        if not now:
+            state, detail = "missing", "day dir absent or empty"
+        elif combined_from_manifest(now) == row.get("combined_sha256"):
+            state, detail = "ok", None
+        else:
+            anchored = row.get("files_sha256")
+            if isinstance(anchored, dict) and anchored:
+                changed = sorted(n for n, h in anchored.items() if now.get(n) != h)
+                added = sorted(n for n in now if n not in anchored)
+                if changed:
+                    state = "drift"
+                    detail = {"changed_or_removed": changed, "added": added}
+                else:
+                    state, detail = "addendum", {"added": added}
+            else:
+                state, detail = "unknown", "no manifest on this anchor row"
+        report["days"][day] = {"state": state, "detail": detail,
+                               "attestation_uid": row.get("attestation_uid")}
+        report["counts"][state] = report["counts"].get(state, 0) + 1
+    try:
+        DRIFT_REPORT.parent.mkdir(parents=True, exist_ok=True)
+        DRIFT_REPORT.write_text(json.dumps(report, indent=1, sort_keys=True))
+    except Exception:
+        pass
+    return report
+
+
+def attested_dates() -> set[str]:
+    """Days with a live (non-revoked) anchor. A revoked anchor's day becomes
+    attestable again — revocation is a correction, and the corrected value
+    should go back on-chain the next night."""
+    return {r["snapshot_date"] for r in live_anchors() if r.get("snapshot_date")}
 
 
 def head_commit() -> str:
@@ -101,18 +179,36 @@ def main(argv: list[str]) -> int:
     only_date = None
     if "--date" in argv:
         only_date = argv[argv.index("--date") + 1]
+    if "--verify" in argv:
+        rep = verify_anchors()
+        c = rep["counts"]
+        bad = c.get("drift", 0) + c.get("missing", 0) + c.get("unknown", 0)
+        print(f"[attest] verify: {c.get('ok', 0)} ok, "
+              f"{c.get('addendum', 0)} addendum, {c.get('drift', 0)} DRIFT, "
+              f"{c.get('unknown', 0)} unknown, {c.get('missing', 0)} missing "
+              f"-> {DRIFT_REPORT}")
+        for day, d in sorted(rep["days"].items()):
+            if d["state"] != "ok":
+                print(f"[attest]   {day}: {d['state'].upper()} {d['detail']}")
+        return 0 if not bad else 3
+    per_run = 10**9 if "--all" in argv else MAX_PER_RUN
 
     if not SNAP_DIR.is_dir():
         print("[attest] no snapshots dir — nothing to anchor")
         return 0
 
     seen = attested_dates()
+    # Only COMPLETED snapshots are anchorable: snapshot_meta.json is the
+    # completion marker daily_snapshot writes last. 2026-08-22's disk-full run
+    # left a truncated, meta-less dir — anchoring that on-chain would have
+    # attested a corrupt file forever. A failed day is a MISSED day here.
     days = sorted(d.name for d in SNAP_DIR.iterdir()
                   if d.is_dir() and d.name not in seen
+                  and (d / "snapshot_meta.json").exists()
                   and (only_date is None or d.name == only_date))
     # newest first, capped: a long-unattested backlog drains a few days per
     # night instead of producing a burst of transactions
-    todo = list(reversed(days))[:MAX_PER_RUN]
+    todo = list(reversed(days))[:per_run]
     if not todo:
         print("[attest] all snapshot days already attested")
         return 0
@@ -139,7 +235,8 @@ def main(argv: list[str]) -> int:
     LEDGER.parent.mkdir(parents=True, exist_ok=True)
     done = 0
     for day in todo:
-        sha = combined_sha(SNAP_DIR / day)
+        manifest = file_manifest(SNAP_DIR / day)
+        sha = combined_from_manifest(manifest)
         if sha is None:
             continue
         data = eas.encode_anchor_data(day, sha, head)
@@ -169,6 +266,7 @@ def main(argv: list[str]) -> int:
                 "schema_version": eas.ANCHOR_SCHEMA_VERSION,
                 "snapshot_date": day,
                 "combined_sha256": sha,
+                "files_sha256": manifest,        # M10: per-file manifest
                 "source_head_commit": head,
                 "chain": "base",
                 "schema_uid": "0x" + uid.hex(),

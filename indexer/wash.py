@@ -62,6 +62,13 @@ TOP_SELLERS = int(os.environ.get("WASH_TOP_SELLERS", "150"))
 SELF_THRESH = float(os.environ.get("WASH_SELF_THRESH", "0.20"))
 FUNDED_THRESH = float(os.environ.get("WASH_FUNDED_THRESH", "0.20"))
 RPC_TIMEOUT = float(os.environ.get("WASH_RPC_TIMEOUT", "20"))
+# v5 (H7): the funded-payer lookback walks this many hops of USDC transfers
+# out from the seller (1 = direct seller→payer only, the v3 blind spot: one
+# intermediary defeated it). Fan-out and a per-chain wall budget bound the
+# RPC cost; the hops actually achieved are recorded per seller.
+FUNDING_HOPS = int(os.environ.get("WASH_FUNDING_HOPS", "2"))
+FUNDING_FANOUT = int(os.environ.get("WASH_FUNDING_FANOUT", "25"))
+FUNDING_HOP_BUDGET_S = float(os.environ.get("WASH_FUNDING_HOP_BUDGET_S", "240"))
 # Statement timeout for the wash/clean pass (ms). 600000 (10 min) fit a
 # same-day run but not a multi-day catch-up: on 2026-08-12 a 3-day catch-up's
 # Polygon clean-metrics aggregate (indexer/wash.py's per-chain clean loop)
@@ -191,6 +198,42 @@ def fetch_sent_recipients(session, rpc: str, usdc: str, seller: str,
     return left | right
 
 
+def fetch_funding_ancestry(session, rpc: str, usdc: str, seller: str,
+                           lo: int, hi: int, payers: set, hops: int,
+                           fanout: int, deadline: float,
+                           skip: set | None = None) -> tuple[set | None, int]:
+    """Wallets reachable from `seller` by up to `hops` USDC transfers
+    (seller → X → Y …), for the funded-payer intersection. Hop 1 is the v3
+    direct set; deeper hops expand at most `fanout` intermediaries each (never
+    a wallet in `payers` — a payer is already a hit — nor one in `skip`,
+    e.g. relayers) and stop at `deadline`. Returns (reached | None, hops_done):
+    None = hop 1 itself failed (recorded as lookback_ok=False upstream);
+    hops_done < hops = budget/fan-out truncated the walk, honestly recorded."""
+    first = fetch_sent_recipients(session, rpc, usdc, seller, lo, hi)
+    if first is None:
+        return None, 0
+    reached = set(first)
+    frontier = {w for w in first if w not in payers and w not in (skip or ())}
+    done = 1
+    for h in range(2, max(1, hops) + 1):
+        if not frontier or time.time() >= deadline:
+            break
+        nxt: set = set()
+        for w in sorted(frontier)[:fanout]:
+            if time.time() >= deadline:
+                break
+            r = fetch_sent_recipients(session, rpc, usdc, w, lo, hi)
+            if r:
+                nxt |= r
+        if not nxt:
+            break
+        done = h
+        frontier = {w for w in nxt if w not in reached and w not in payers
+                    and w not in (skip or ())}
+        reached |= nxt
+    return reached, done
+
+
 def _witnessed_floor(store, chain: str) -> int:
     """WITNESSED-regime lower bound for nightly analysis. After a historical
     backfill, the nightly wash/clean pipeline analyzes only what the indexer
@@ -204,24 +247,101 @@ def _witnessed_floor(store, chain: str) -> int:
         return 0
 
 
+# Hard client-side deadline for the reciprocal scan, seconds. This is the
+# belt for the server timeout's suspenders: 2026-08-27 proved (by elimination
+# — the role default cancels at 2min, a committed SET at 30min, and the client
+# heard NEITHER for 2.5h) that Supabase's pooler can kill the backend while
+# holding the client's socket open, a state no server-side timeout and no TCP
+# keepalive can surface. The deadline runs the scan on its own DISPOSABLE
+# connection in a worker thread; on expiry the main thread cancels/closes that
+# connection and moves on — the run's primary connection is never touched, so
+# nothing can be poisoned and nothing can wait forever.
+RECIP_DEADLINE_SEC = int(os.environ.get("X402_RECIP_DEADLINE_SEC", "1200"))
+
+
+def _reciprocal_sql(floors: dict) -> str:
+    """The reciprocal-pair SQL. Distinct-pairs rewrite (2026-08-27): the old
+    row-level self-join probed the (chain,seller) index once per settlement
+    row (~30M probes) — hours, and the query that froze three nights running.
+    Collapsing to DISTINCT (chain,seller,payer) pairs first (~one bounded
+    index scan), then self-joining the small pairs set, computes the IDENTICAL
+    result — reciprocality is about pair EXISTENCE, row multiplicity never
+    mattered — in minutes."""
+    case = " ".join(f"WHEN '{ch}' THEN {fl}" for ch, fl in floors.items() if fl)
+    bound = (f" AND block_number >= CASE chain {case} ELSE 0 END") if case else ""
+    return (
+        "WITH pairs AS (SELECT DISTINCT chain, seller, payer FROM settlements "
+        f"WHERE seller <> payer{bound}) "
+        "SELECT p1.chain, p1.seller, p1.payer FROM pairs p1 "
+        "JOIN pairs p2 ON p2.chain = p1.chain AND p2.seller = p1.payer "
+        "AND p2.payer = p1.seller")
+
+
 def _reciprocal_sellers(store) -> dict:
     """{(chain, wallet)} participating in A<->B reciprocal settlement pairs
-    within the witnessed regime. Self-join is index-assisted via
-    (chain, seller); runs nightly with the statement timeout lifted."""
+    within the witnessed regime. Postgres: runs under a hard client deadline
+    on a disposable connection (see RECIP_DEADLINE_SEC). SQLite (tests/dev):
+    direct call — small data, no pooler, no zombie class."""
     floors = {ch: _witnessed_floor(store, ch) for ch in WASH_CHAINS}
-    case = " ".join(f"WHEN '{ch}' THEN {fl}" for ch, fl in floors.items() if fl)
-    bound = ""
-    if case:
-        bound = (f" AND s1.block_number >= CASE s1.chain {case} ELSE 0 END"
-                 f" AND s2.block_number >= CASE s2.chain {case} ELSE 0 END")
-    rows = store.db.execute(
-        "SELECT DISTINCT s1.chain, s1.seller, s1.payer FROM settlements s1 "
-        "JOIN settlements s2 ON s2.chain=s1.chain AND s2.seller=s1.payer "
-        "AND s2.payer=s1.seller WHERE s1.seller <> s1.payer" + bound).fetchall()
+    sql = _reciprocal_sql(floors)
+    if store.PH == "%s":
+        rows = _run_with_deadline(store, sql, RECIP_DEADLINE_SEC)
+    else:
+        rows = store.db.execute(sql).fetchall()
     out: dict = {}
     for ch, seller, payer in rows:
         out.setdefault(ch, set()).update((seller, payer))
     return out
+
+
+def _run_with_deadline(store, sql: str, deadline_sec: int):
+    """Execute `sql` on a fresh, dedicated Postgres connection in a worker
+    thread; enforce a wall-clock deadline from the MAIN thread. On expiry:
+    cancel the query (best-effort), close the disposable connection, and
+    raise TimeoutError — which _reciprocal_sellers' caller already handles as
+    'scan unavailable, continue'. The run's primary connection never
+    participates, so a zombie socket here costs one skipped scan, never a
+    frozen night. The abandoned worker thread is a daemon on a doomed
+    connection: it dies with the close/cancel, and even in the worst case it
+    can never block the run again."""
+    import threading
+    conn = store._connect()
+    result: list = []
+    err: list = []
+
+    def _work():
+        try:
+            cur = conn.cursor()
+            cur.execute(f"SET statement_timeout='{WASH_STATEMENT_TIMEOUT_MS}'")
+            conn.commit()
+            cur.execute(sql)
+            result.append(cur.fetchall())
+        except Exception as e:   # pragma: no cover - transport-dependent
+            err.append(e)
+
+    t = threading.Thread(target=_work, daemon=True,
+                         name="wash-reciprocal-deadline")
+    t.start()
+    t.join(deadline_sec)
+    if t.is_alive():
+        try:
+            conn.cancel()
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise TimeoutError(
+            f"reciprocal scan exceeded {deadline_sec}s client deadline "
+            f"(disposable connection cancelled+closed; run unaffected)")
+    try:
+        conn.close()
+    except Exception:
+        pass
+    if err:
+        raise err[0]
+    return result[0] if result else []
 
 
 def _concentration_scan(store, date: str) -> dict:
@@ -276,17 +396,186 @@ def _concentration_scan(store, date: str) -> dict:
             max_pv = store._norm_vol(max_pv)
             pshare = (max_pv / vol) if vol else 0.0
             out[ch].add(seller)
+            # v5 (M7): concentration is a CAP signal, not conduct. It must
+            # not set `flagged` (scores read that as a live wash flag → F /
+            # DECLINE, and anyone can make a small seller "concentrated" by
+            # pushing volume at it), and it must not overwrite the funded-
+            # lookback row that shares this PK: merge onto whatever the
+            # lookback already recorded, and persist the share itself.
+            prev = store.db.execute(store.q(
+                "SELECT unique_payers, self_pay_ratio, funded_payers, "
+                "funded_payer_ratio, lookback_ok, reciprocal, flagged, "
+                "thresholds FROM wash_signals WHERE measured_date=? AND "
+                "chain=? AND seller=?"), (date, ch, seller)).fetchone()
+            prev_thr: dict = {}
+            if prev and prev[7]:
+                try:
+                    prev_thr = json.loads(prev[7]) or {}
+                except Exception:
+                    prev_thr = {}
             store.record_wash_signal(date, ch, seller, {
                 "tx_count": int(cnt),
-                "top_payer_vol_share": round(pshare, 4),
-                "volume_usd": round(vol / 1e6, 2),
-                "concentration": True,
-                "flagged": True,
-                "thresholds": {"conc_share": CONC_SHARE,
+                "unique_payers": prev[0] if prev else None,
+                "self_pay_ratio": prev[1] if prev else None,
+                "funded_payers": prev[2] if prev else None,
+                "funded_payer_ratio": prev[3] if prev else None,
+                "lookback_ok": prev[4] if prev else None,
+                "reciprocal": bool(prev[5]) if prev else False,
+                "flagged": bool(prev[6]) if prev else False,
+                "thresholds": {**prev_thr,
+                               "concentration": True,
+                               "top_payer_vol_share": round(pshare, 4),
+                               "volume_usd": round(vol / 1e6, 2),
+                               "conc_share": CONC_SHARE,
                                "conc_min_tx": CONC_MIN_TX,
                                "conc_min_vol_usd": CONC_MIN_VOL}}, _utcnow())
     store.db.commit()
     return out
+
+
+FACILITATOR_BOARD_KEY = "facilitator_leaderboard"
+
+
+def _facilitator_name_map() -> dict:
+    """(chain, addr) -> facilitator display name, from the registry's
+    `facilitators` block. EVM addresses lowercased, Solana kept case-sensitive
+    — matching store_facilitator_totals' addr_to_fid convention."""
+    out: dict = {}
+    try:
+        reg = json.loads(_REGISTRY.read_text())
+    except Exception:
+        return out
+    for name, chains in (reg.get("facilitators") or {}).items():
+        if not isinstance(chains, dict):
+            continue
+        for ch, lst in chains.items():
+            if not isinstance(lst, list):
+                continue
+            for e in lst:
+                a = e.get("address") if isinstance(e, dict) else e
+                if not a:
+                    continue
+                out[(ch, a if ch == "solana" else a.lower())] = name
+    return out
+
+
+WASH_EXCLUSIONS_KEY = "wash_exclusions"
+
+
+def excluded_union(flagged, concentration, conc_ok):
+    """The set of sellers run_wash removed from clean, per chain: the wash
+    bucket UNION the single-payer concentration bucket. (Self-pay is handled
+    in-query, not by seller-set, so it isn't listed here.) This union is what
+    a per-facilitator clean scan must exclude to reconcile with clean_metrics."""
+    out = {}
+    for ch in WASH_CHAINS:
+        s = set(flagged.get(ch, set()))
+        if conc_ok:
+            s |= set(concentration.get(ch, set()))
+        out[ch] = s
+    return out
+
+
+def store_wash_exclusions(store, date, flagged, concentration, conc_ok):
+    """Persist the EXACT seller-exclusion sets run_wash used for `date`, so the
+    (heavier) per-facilitator leaderboard scan can run AFTER the nightly —
+    off its critical path — yet still reconcile exactly with clean_metrics.
+    Cheap: it serializes seller lists, runs no scan. Called from run_wash."""
+    payload = {
+        "date": date,
+        "conc_ok": conc_ok,
+        "by_chain": {ch: sorted(s) for ch, s in
+                     excluded_union(flagged, concentration, conc_ok).items()},
+    }
+    store.set_meta(WASH_EXCLUSIONS_KEY, payload)
+    return payload
+
+
+def build_facilitator_board(store, date, excluded):
+    """Per-facilitator CLEAN (wash-adjusted) volume for the EVM witnessed
+    regime, using the pre-computed `excluded` seller sets (see excluded_union /
+    store_wash_exclusions) rather than re-running the wash heuristics. Same
+    scope + same exclusions as the per-chain clean_metrics, with `facilitator`
+    added to the GROUP BY, so summing per-facilitator clean over a chain
+    reconciles exactly with that chain's clean_metrics row — a decomposition of
+    the same clean number, never a different method.
+
+    `excluded`: {chain: set(sellers)} — the wash∪concentration union. Self-pay
+    is excluded in-query (payer=seller, for sellers not already in `excluded`).
+    One scoped scan per chain; meant to run POST-nightly (serving/
+    precompute_facilitator_board.py). Best-effort: a chain that errors is
+    skipped, never poisoning the rest. Returns the meta payload.
+    """
+    name_map = _facilitator_name_map()
+    board: dict = {}   # name -> {chain: {clean_settlements, clean_volume_usd, scoped_*}}
+    covered = []
+    for ch in WASH_CHAINS:
+        try:
+            wb = _witnessed_floor(store, ch)
+            rel = _scoped_relayers(ch)
+            if not rel:
+                continue
+            rph = ",".join(["?"] * len(rel))
+            exs = _excluded_sellers(rel)
+            xph = ",".join(["?"] * len(exs))
+            scope = (f"chain=? AND facilitator IN ({rph}) AND block_number >= ? "
+                     f"AND seller NOT IN ({xph})")
+            sargs = (ch, *rel, wb, *exs)
+            excl = sorted(excluded.get(ch) or set())
+
+            def _cnt_sum(cond, cargs):
+                if cond is None:
+                    return ["0", "0"], []
+                return ([f"COUNT(*) FILTER (WHERE {cond})",
+                         f"COALESCE(SUM(amount) FILTER (WHERE {cond}),0)"],
+                        [*cargs, *cargs])
+            # wash+concentration union (a single seller-set) + self-pay for
+            # sellers not already in that set — matches clean_metrics exactly.
+            ex_sel, ex_args = _cnt_sum(
+                f"seller IN ({','.join(['?'] * len(excl))})" if excl else None, excl)
+            sp_sel, sp_args = _cnt_sum(
+                "payer=seller"
+                + (f" AND seller NOT IN ({','.join(['?'] * len(excl))})"
+                   if excl else ""), excl)
+            rows = store.db.execute(store.q(
+                "SELECT facilitator, COUNT(*), COALESCE(SUM(amount),0), "
+                + ", ".join([*ex_sel, *sp_sel])
+                + f" FROM settlements WHERE {scope} GROUP BY facilitator"),
+                (*ex_args, *sp_args, *sargs)).fetchall()
+            for r in rows:
+                fac = r[0]
+                total, vol = int(r[1]), int(r[2])
+                ex_n, ex_v, sp_n, sp_v = (int(x) for x in r[3:7])
+                clean_n = total - ex_n - sp_n
+                clean_v = vol - ex_v - sp_v
+                key = fac if ch == "solana" else (fac or "").lower()
+                name = name_map.get((ch, key)) or "unnamed registry relayer"
+                slot = board.setdefault(name, {}).setdefault(ch, {
+                    "clean_settlements": 0, "clean_volume_usd": 0.0,
+                    "scoped_settlements": 0, "scoped_volume_usd": 0.0})
+                slot["clean_settlements"] += clean_n
+                slot["clean_volume_usd"] = round(
+                    slot["clean_volume_usd"] + clean_v / 1e6, 2)
+                slot["scoped_settlements"] += total
+                slot["scoped_volume_usd"] = round(
+                    slot["scoped_volume_usd"] + vol / 1e6, 2)
+            covered.append(ch)
+        except Exception as e:
+            print(f"[wash] facilitator board {ch} failed: {e}", file=sys.stderr)
+            try:
+                store.db.rollback()
+            except Exception:
+                pass
+    return {
+        "date": date,
+        "method_version": 1,
+        "chains": covered,
+        "regime": ("EVM witnessed; x402-scoped (facilitator in registry); "
+                   "wash-adjusted (flagged sellers + single-payer concentration "
+                   "+ self-pay excluded) — a decomposition of clean_metrics by "
+                   "facilitator, same scope and exclusions"),
+        "by_facilitator": board,
+    }
 
 
 def run_wash(store, date: str) -> None:
@@ -301,8 +590,19 @@ def run_wash(store, date: str) -> None:
     try:
         store.db.execute(
             f"SET statement_timeout='{WASH_STATEMENT_TIMEOUT_MS}'")   # 30 min
+        # COMMIT the SET immediately: under psycopg (autocommit=False) it
+        # joins the open transaction, and Postgres reverts a non-LOCAL SET
+        # when that transaction rolls back — so without this commit, the
+        # FIRST section-failure rollback below silently dropped the 30-min
+        # lift and every later heavy scan ran under the role's short default
+        # timeout, cancelling the rest of the pass piecemeal (2026-08-27
+        # review finding). Committed, the SET survives any later rollback.
+        store.db.commit()
     except Exception:
-        pass
+        try:
+            store.db.rollback()
+        except Exception:
+            pass
 
     recip_ok = True
     try:
@@ -316,11 +616,16 @@ def run_wash(store, date: str) -> None:
         print(f"[wash] reciprocal scan failed (continuing): {e}", file=sys.stderr)
         # Postgres: a failed statement aborts the transaction; without a
         # rollback every later query dies with InFailedSqlTransaction
-        # (observed 2026-08-01 when the scan hit the statement timeout)
+        # (observed 2026-08-01 when the scan hit the statement timeout).
+        # If even rollback fails the MAIN connection is dead (pooler zombie)
+        # — swap it for a fresh one so the rest of the pass still runs.
         try:
             store.db.rollback()
         except Exception:
-            pass
+            try:
+                store.reconnect()
+            except Exception:
+                pass
 
     flagged: dict = {ch: set() for ch in WASH_CHAINS}   # chain -> flagged sellers
     # batch/manual flags (e.g. the 2026-07-31 Polygon payment ring): loaded
@@ -389,7 +694,15 @@ def run_wash(store, date: str) -> None:
                     store.db.rollback()
                 except Exception:
                     pass
+    # Chains whose flagging pass FAILED mid-way. Such a chain must be skipped
+    # by clean metrics + the exclusions store below: computing "clean" with a
+    # partially-built flag set would publish an overstated number, which is
+    # worse than the honest carry-forward a missing row triggers. (2026-08-27
+    # review: this loop used to be unwrapped — one DB error here aborted the
+    # whole pass, losing BOTH chains' clean rows and the exclusions meta.)
+    flagging_failed: set = set()
     for ch in WASH_CHAINS:
+      try:
         cfg = CHAINS.get(ch)
         if not cfg:
             continue
@@ -429,11 +742,15 @@ def run_wash(store, date: str) -> None:
         print(f"[wash] {ch}: lookback on top {len(tops)} scoped sellers "
               f"({covered:,}/{total:,} scoped settlements = "
               f"{covered/max(1,total):.0%} coverage)")
+        hop_deadline = time.time() + FUNDING_HOP_BUDGET_S
+        rel_set = set(rel)
         for seller, cnt, self_pay in tops:
             payers = {p for (p,) in store.db.execute(store.q(
                 "SELECT DISTINCT payer FROM settlements WHERE chain=? AND seller=? "
                 "AND block_number >= ?"), (ch, seller, wb)).fetchall()}
-            recips = fetch_sent_recipients(session, rpc, cfg.usdc, seller, lo, hi)
+            recips, hops_done = fetch_funding_ancestry(
+                session, rpc, cfg.usdc, seller, lo, hi, payers,
+                FUNDING_HOPS, FUNDING_FANOUT, hop_deadline, skip=rel_set)
             funded = (payers & recips) if recips is not None else None
             funded_ratio = (len(funded) / len(payers)) if (funded is not None and payers) else None
             self_ratio = (self_pay or 0) / cnt if cnt else 0
@@ -453,9 +770,19 @@ def run_wash(store, date: str) -> None:
                 "reciprocal": is_recip, "flagged": is_flagged,
                 "thresholds": {"self": SELF_THRESH, "funded": FUNDED_THRESH,
                                "top_n": TOP_SELLERS,
+                               "funding_hops": hops_done,
                                "recip_scan_ok": recip_ok}}, _utcnow())
             time.sleep(0.15)
         store.db.commit()
+      except Exception as e:
+        flagging_failed.add(ch)
+        print(f"[wash] {ch} flagging pass FAILED (isolated; clean metrics "
+              f"for {ch} will carry forward): {type(e).__name__}: {e}",
+              file=sys.stderr)
+        try:
+            store.db.rollback()
+        except Exception:
+            pass
 
     # WASH pattern 3 — single-payer concentration (see module docstring).
     # ALL scoped sellers, not sampled to TOP_SELLERS: unlike the funded-payer
@@ -483,6 +810,12 @@ def run_wash(store, date: str) -> None:
     # live; historical clean numbers come from the one-time report batch pass.
     for ch in WASH_CHAINS:
         try:
+            if ch in flagging_failed:
+                # a partial flag set would OVERSTATE clean — no row tonight;
+                # the dashboard carries the last real row forward honestly
+                print(f"[wash] {ch}: clean metrics skipped — flagging failed "
+                      f"this run (carry-forward)", file=sys.stderr)
+                continue
             wb = _witnessed_floor(store, ch)
             rel = _scoped_relayers(ch)
             if not rel:
@@ -497,42 +830,49 @@ def run_wash(store, date: str) -> None:
             scope = (f"chain=? AND facilitator IN ({rph}) AND block_number >= ? "
                      f"AND seller NOT IN ({xph})")
             sargs = (ch, *rel, wb, *exs)
-            total, vol = store.db.execute(store.q(
-                f"SELECT COUNT(*), COALESCE(SUM(amount),0) FROM settlements "
-                f"WHERE {scope}"), sargs).fetchone()
             excl = list(flagged[ch])
-            if excl:
-                ph = ",".join(["?"] * len(excl))
-                ex_n, ex_v = store.db.execute(store.q(
-                    f"SELECT COUNT(*), COALESCE(SUM(amount),0) FROM settlements "
-                    f"WHERE {scope} AND seller IN ({ph})"),
-                    (*sargs, *excl)).fetchone()
-            else:
-                ex_n, ex_v = 0, 0
             # CONCENTRATION — a separate, named exclusion class (pattern 3).
             # Only sellers NOT already in the wash bucket count here, or a
             # seller flagged by both cycles/self-pay/etc AND concentration
             # would have its settlements subtracted twice.
             conc_only = [s for s in concentration.get(ch, set()) if s not in flagged[ch]] \
                 if conc_ok else []
-            if conc_only:
-                cph = ",".join(["?"] * len(conc_only))
-                cx_n, cx_v = store.db.execute(store.q(
-                    f"SELECT COUNT(*), COALESCE(SUM(amount),0) FROM settlements "
-                    f"WHERE {scope} AND seller IN ({cph})"),
-                    (*sargs, *conc_only)).fetchone()
-            else:
-                cx_n, cx_v = 0, 0
             # self-pay must skip BOTH exclusion buckets, or a self-pay row
             # belonging to an already-excluded seller (wash OR concentration)
             # gets subtracted a second time — that seller's rows are already
-            # fully removed by the ex_n/cx_n queries above.
+            # fully removed by the wash/concentration figures.
             already = excl + conc_only
-            sp_n, sp_v = store.db.execute(store.q(
-                f"SELECT COUNT(*), COALESCE(SUM(amount),0) FROM settlements "
-                f"WHERE {scope} AND payer=seller "
-                + (f"AND seller NOT IN ({','.join(['?'] * len(already))})" if already else "")),
-                (*sargs, *already) if already else sargs).fetchone()
+
+            # ONE scan, four figures. These used to be four sequential
+            # aggregates over the same scope; on 2026-08-15 polygon's pass
+            # (7.7M scoped rows x 4 scans) ran past the 30-min statement
+            # timeout and the chain lost its clean row for the night, while
+            # base's squeaked through in ~4 min. FILTER folds every
+            # exclusion class into the ONE scope scan, so adding exclusion
+            # classes no longer multiplies the runtime. (FILTER is standard
+            # SQL, supported by Postgres and SQLite >= 3.30.)
+            def _cnt_sum(cond, cargs):
+                if cond is None:
+                    return ["0", "0"], []
+                return ([f"COUNT(*) FILTER (WHERE {cond})",
+                         f"COALESCE(SUM(amount) FILTER (WHERE {cond}),0)"],
+                        [*cargs, *cargs])
+            ex_sel, ex_args = _cnt_sum(
+                f"seller IN ({','.join(['?'] * len(excl))})" if excl else None,
+                excl)
+            cx_sel, cx_args = _cnt_sum(
+                f"seller IN ({','.join(['?'] * len(conc_only))})"
+                if conc_only else None, conc_only)
+            sp_sel, sp_args = _cnt_sum(
+                "payer=seller"
+                + (f" AND seller NOT IN ({','.join(['?'] * len(already))})"
+                   if already else ""), already)
+            (total, vol, ex_n, ex_v, cx_n, cx_v, sp_n, sp_v) = store.db.execute(
+                store.q("SELECT " + ", ".join(
+                    ["COUNT(*)", "COALESCE(SUM(amount),0)",
+                     *ex_sel, *cx_sel, *sp_sel])
+                    + f" FROM settlements WHERE {scope}"),
+                (*ex_args, *cx_args, *sp_args, *sargs)).fetchone()
             clean_n = int(total) - int(ex_n) - int(cx_n) - int(sp_n)
             clean_v = int(vol) - int(ex_v) - int(cx_v) - int(sp_v)
             # The concentration decomposition is persisted in coverage_note
@@ -589,6 +929,32 @@ def run_wash(store, date: str) -> None:
                 store.db.rollback()
             except Exception:
                 pass
+
+    # Persist the exact exclusion sets for the facilitator leaderboard. This is
+    # CHEAP (serializes seller lists, no scan) — it keeps the leaderboard off
+    # the nightly's critical path: the heavier per-facilitator scan runs
+    # AFTER the nightly (serving/precompute_facilitator_board.py) against these
+    # exact sets, so it still reconciles with clean_metrics without lengthening
+    # the nightly. Guarded so it can never affect the clean_metrics above.
+    try:
+        if flagging_failed:
+            # a chain with a partial flag set must not feed the leaderboard —
+            # the board would overstate its clean figure. Keep the last GOOD
+            # exclusions meta in place (the board's freshness gate handles
+            # staleness); storing partial sets would look complete.
+            print(f"[wash] exclusions store SKIPPED — flagging failed for "
+                  f"{sorted(flagging_failed)}; leaderboard keeps last good "
+                  f"sets", file=sys.stderr)
+        else:
+            store_wash_exclusions(store, date, flagged, concentration, conc_ok)
+            print("[wash] wash exclusion sets stored (facilitator leaderboard "
+                  "feeds off these post-nightly)")
+    except Exception as e:
+        print(f"[wash] wash exclusions store failed: {e}", file=sys.stderr)
+        try:
+            store.db.rollback()
+        except Exception:
+            pass
 
     # SOLANA clean (v2) — GATED. Solana has no eth_getLogs equivalent, so its
     # funded-loop signal comes from an off-rail funding graph built by a separate

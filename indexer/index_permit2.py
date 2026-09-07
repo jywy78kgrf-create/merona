@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from chain import ChainClient
 from decode import TRANSFER_TOPIC, decode_transfer
 from storage import Store
+import poison
 
 # x402ExactPermit2Proxy — canonical CREATE2 address, identical bytecode on
 # Base / Polygon / Arbitrum (and other EVM chains).
@@ -63,13 +64,29 @@ def index_subrange_permit2(client: ChainClient, store: Store, lo: int, hi: int,
     #    settlement. Token is arbitrary (non-USDC); recorded per row.
     rows = []
     for tx in settled_txs:
-        rcpt = client.get_transaction_receipt(tx)
-        if not rcpt:
+        # H6: a null receipt for a tx we just saw settle is NOT "not found" —
+        # retry, then leave the range uncommitted (raise) rather than commit
+        # it as complete with the rows silently missing; a tx null for
+        # POISON_AFTER runs is skipped + recorded so it can never wedge us.
+        rcpt = poison.receipt_or_skip(client, store, label, tx)
+        if rcpt is None:
             continue
         for lg in rcpt.get("logs", []):
-            topics = lg.get("topics") or []
-            if len(topics) == 3 and topics[0].lower() == TRANSFER_TOPIC:
+            # H8: only a well-formed ERC-20 Transfer (3 topics, exactly one
+            # uint256 of data, not emitted by the proxy itself). A crafted
+            # log with oversized data used to overflow the amount column and
+            # abort this chain's Permit2 index at this gap every night.
+            why = poison.transfer_log_ok(lg, TRANSFER_TOPIC, PERMIT2_PROXY)
+            if why:
+                if (lg.get("topics") or [None])[0] and \
+                        str(lg["topics"][0]).lower() == TRANSFER_TOPIC:
+                    poison.note(store, label, tx, f"skipped log {lg.get('logIndex')}: {why}")
+                continue
+            try:
                 rows.append(decode_transfer(lg, label))
+            except Exception as e:
+                poison.note(store, label, tx, f"decode failed: {type(e).__name__}: {e}")
+                continue
 
     # 3. Enrich timestamps (receipts never carry blockTimestamp).
     if ts_cache is None:

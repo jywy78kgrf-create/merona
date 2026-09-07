@@ -57,6 +57,24 @@ def _get(path: str, headers: dict | None = None) -> tuple[int, dict | None]:
     return status, (json.loads(body) if body else None)
 
 
+def _get_full(path: str, headers: dict | None = None):
+    """(status, response_headers, body) — like _get but also parses the
+    response header block, for asserting the v2 PAYMENT-REQUIRED /
+    PAYMENT-RESPONSE headers."""
+    h = _handler(path, headers)
+    h.do_GET()
+    raw = h.wfile.getvalue()
+    head, _, body = raw.partition(b"\r\n\r\n")
+    lines = head.split(b"\r\n")
+    status = int(lines[0].split(b" ")[1])
+    hdrs = {}
+    for ln in lines[1:]:
+        if b":" in ln:
+            k, _, v = ln.partition(b":")
+            hdrs[k.decode().strip()] = v.decode().strip()
+    return status, hdrs, (json.loads(body) if body else None)
+
+
 class _FakeFacilitator:
     """Stands in for x402pay.requests — records the requirements body each
     verify/settle call was made with, so tests can assert the SAME price was
@@ -194,6 +212,198 @@ def test_free_mode_serves_unpaid_delivery_without_402(tmp_path, monkeypatch):
     assert body["pricing"].startswith("free — no key, no signup")
     assert f"${x402pay.PRICE_USD:g}" in body["pricing"]
     assert fac.verify_bodies == [] and fac.settle_bodies == []
+
+
+# --- Part 2b: X402_DISCOVERABLE_PAID — one lane 402s for machine discovery ----
+def test_discoverable_paid_forces_402_on_delivery_even_in_free_mode(monkeypatch):
+    """The x402scan-discoverability guarantee: with FREE_MODE ON but
+    X402_DISCOVERABLE_PAID carving out /v1/delivery/, an unpaid probe of the
+    delivery lane gets a proper 402 + x402 `accepts` (at the delivery price) —
+    the schema a resource crawler needs — while the deployment stays otherwise
+    free. A configured non-matching key forces the anonymous/unpaid lane."""
+    monkeypatch.setattr(api, "FREE_MODE", True)
+    monkeypatch.setattr(api, "DISCOVERABLE_PAID", ("/v1/delivery/",))
+    monkeypatch.setattr(x402pay, "PAYTO", PAYTO)
+    monkeypatch.setattr(api, "KEYS", {"k1": "tester"})
+    code, body = _get(f"/v1/delivery/base/{SELLER}")
+    assert code == 402
+    assert body["x402Version"] == 2          # emits v2 by default now
+    assert body["accepts"][0]["maxAmountRequired"] == str(
+        int(round(api.DELIVERY_PRICE_USD * 1e6)))
+    assert body["accepts"][0]["description"] == api.DELIVERY_PAY_DESC
+
+
+def test_discoverable_paid_leaves_other_lanes_free(monkeypatch):
+    """Only the carved-out prefix changes: /v1/trust/ must NOT 402 while
+    /v1/delivery/ is discoverable-paid — the carve-out is per-prefix, not a
+    global paywall."""
+    monkeypatch.setattr(api, "FREE_MODE", True)
+    monkeypatch.setattr(api, "DISCOVERABLE_PAID", ("/v1/delivery/",))
+    monkeypatch.setattr(x402pay, "PAYTO", PAYTO)
+    monkeypatch.setattr(api, "KEYS", {"k1": "tester"})
+    monkeypatch.setattr(api, "_query", lambda *a, **k: [])
+    code, _ = _get(f"/v1/trust/base/{SELLER}")
+    assert code != 402                       # stayed free, not paywalled
+
+
+def test_discoverable_paid_is_noop_without_a_payto(tmp_path, monkeypatch):
+    """Safety: a prefix marked discoverable-paid while x402pay is NOT enabled
+    (no payTo to charge) keeps serving FREE rather than dropping to the 401
+    lane — the carve-out must never turn a free lane into an error when there
+    is nothing to bill."""
+    receipts = tmp_path / "receipts.jsonl"
+    receipts.write_text(json.dumps({
+        "ts": "2026-08-07T00:00:00Z", "network": "base", "pay_to": SELLER,
+        "outcome": "delivered", "url": "https://s.example/x",
+        "amount_base_units": 20000,
+        "settlement": {"transaction": "0x" + "22" * 32}}) + "\n")
+    _reset_delivery_cache(monkeypatch, receipts)
+    monkeypatch.setattr(api, "FREE_MODE", True)
+    monkeypatch.setattr(api, "DISCOVERABLE_PAID", ("/v1/delivery/",))
+    monkeypatch.setattr(x402pay, "PAYTO", None)          # x402pay disabled
+    monkeypatch.setattr(api, "_query", lambda *a, **k: [])
+    monkeypatch.setattr(api, "KEYS", {"k1": "tester"})
+    code, body = _get(f"/v1/delivery/base/{SELLER}")
+    assert code == 200, body
+    assert body["pricing"].startswith("free — no key, no signup")
+
+
+def test_discoverable_paid_paid_retry_settles_in_free_mode(tmp_path, monkeypatch):
+    """The paid retry still completes end-to-end: FREE_MODE on, delivery
+    discoverable-paid, X-PAYMENT attached -> 200 with a settled receipt at the
+    delivery price."""
+    receipts = tmp_path / "receipts.jsonl"
+    receipts.write_text(json.dumps({
+        "ts": "2026-08-07T00:00:00Z", "network": "base", "pay_to": SELLER,
+        "outcome": "delivered", "url": "https://s.example/x",
+        "amount_base_units": 20000,
+        "settlement": {"transaction": "0x" + "22" * 32}}) + "\n")
+    _reset_delivery_cache(monkeypatch, receipts)
+    monkeypatch.setattr(api, "FREE_MODE", True)
+    monkeypatch.setattr(api, "DISCOVERABLE_PAID", ("/v1/delivery/",))
+    monkeypatch.setattr(api, "_query", lambda *a, **k: [])
+    monkeypatch.setattr(api, "KEYS", {"k1": "tester"})
+    fac = _FakeFacilitator()
+    monkeypatch.setattr(x402pay, "PAYTO", PAYTO)
+    monkeypatch.setattr(x402pay, "requests", fac)
+    code, body = _get(f"/v1/delivery/base/{SELLER}",
+                      headers={"X-PAYMENT": FAKE_PAYMENT})
+    assert code == 200, body
+    delivery_units = str(int(round(api.DELIVERY_PRICE_USD * 1e6)))
+    assert fac.settle_bodies[0]["paymentRequirements"]["maxAmountRequired"] == delivery_units
+
+
+# --- Part 2c: x402 v2 emit (PAYMENT-REQUIRED header) + dual-dialect retry ------
+def test_v2_402_carries_payment_required_header_and_v2_body(monkeypatch):
+    """v2 challenge: the 402 body is x402Version 2 AND carries the base64
+    PAYMENT-REQUIRED header, whose decoded offer is version 2 with the same
+    price-aware accepts. Body keeps `accepts` so a lenient v1 reader works."""
+    monkeypatch.setattr(api, "FREE_MODE", False)
+    monkeypatch.setattr(x402pay, "PAYTO", PAYTO)
+    monkeypatch.setattr(x402pay, "PROTOCOL_VERSION", 2)
+    monkeypatch.setattr(api, "KEYS", {"k1": "tester"})
+    status, hdrs, body = _get_full(f"/v1/delivery/base/{SELLER}")
+    assert status == 402
+    assert body["x402Version"] == 2
+    assert body["accepts"][0]["maxAmountRequired"] == str(
+        int(round(api.DELIVERY_PRICE_USD * 1e6)))
+    assert "PAYMENT-REQUIRED" in hdrs
+    offer = json.loads(base64.b64decode(hdrs["PAYMENT-REQUIRED"]))
+    assert offer["x402Version"] == 2
+    assert offer["accepts"][0]["payTo"] == PAYTO
+    assert offer["accepts"][0]["description"] == api.DELIVERY_PAY_DESC
+
+
+def test_v1_mode_emits_no_payment_required_header(monkeypatch):
+    """X402_VERSION=1 is the escape hatch: pure v1 body, no v2 header."""
+    monkeypatch.setattr(api, "FREE_MODE", False)
+    monkeypatch.setattr(x402pay, "PAYTO", PAYTO)
+    monkeypatch.setattr(x402pay, "PROTOCOL_VERSION", 1)
+    monkeypatch.setattr(api, "KEYS", {"k1": "tester"})
+    status, hdrs, body = _get_full(f"/v1/delivery/base/{SELLER}")
+    assert status == 402
+    assert body["x402Version"] == 1
+    assert "PAYMENT-REQUIRED" not in hdrs
+
+
+def _delivery_receipt_fixture(tmp_path, monkeypatch):
+    """A delivered receipt on file + a fake facilitator wired up; returns the
+    facilitator so a test can inspect the verify/settle bodies."""
+    receipts = tmp_path / "receipts.jsonl"
+    receipts.write_text(json.dumps({
+        "ts": "2026-08-07T00:00:00Z", "network": "base", "pay_to": SELLER,
+        "outcome": "delivered", "url": "https://s.example/x",
+        "amount_base_units": 20000,
+        "settlement": {"transaction": "0x" + "22" * 32}}) + "\n")
+    _reset_delivery_cache(monkeypatch, receipts)
+    monkeypatch.setattr(api, "_query", lambda *a, **k: [])
+    monkeypatch.setattr(api, "KEYS", {"k1": "tester"})
+    fac = _FakeFacilitator()
+    monkeypatch.setattr(x402pay, "PAYTO", PAYTO)
+    monkeypatch.setattr(x402pay, "requests", fac)
+    return fac
+
+
+def test_v2_payment_signature_header_settles_and_returns_both_receipts(
+        tmp_path, monkeypatch):
+    """A v2 client retries with PAYMENT-SIGNATURE (not X-PAYMENT) -> 200, and
+    the receipt comes back in BOTH PAYMENT-RESPONSE (v2) and X-PAYMENT-RESPONSE
+    (v1) headers."""
+    _delivery_receipt_fixture(tmp_path, monkeypatch)
+    status, hdrs, body = _get_full(
+        f"/v1/delivery/base/{SELLER}",
+        headers={"PAYMENT-SIGNATURE": FAKE_PAYMENT})
+    assert status == 200, body
+    assert body["delivery"]["status"] == "delivery_verified"
+    assert "PAYMENT-RESPONSE" in hdrs and "X-PAYMENT-RESPONSE" in hdrs
+    assert hdrs["PAYMENT-RESPONSE"] == hdrs["X-PAYMENT-RESPONSE"]
+
+
+def test_v1_x_payment_header_still_settles_backward_compat(tmp_path, monkeypatch):
+    """Backward compat: the legacy X-PAYMENT header still settles, and still
+    gets both receipt headers back."""
+    _delivery_receipt_fixture(tmp_path, monkeypatch)
+    status, hdrs, body = _get_full(
+        f"/v1/delivery/base/{SELLER}",
+        headers={"X-PAYMENT": FAKE_PAYMENT})
+    assert status == 200, body
+    assert "PAYMENT-RESPONSE" in hdrs and "X-PAYMENT-RESPONSE" in hdrs
+
+
+# --- Part 2d: OpenAPI discovery document (GET /openapi.json) -------------------
+def test_openapi_doc_served_with_x402scan_payment_shape(monkeypatch):
+    """/openapi.json is a valid OpenAPI 3.1 doc, and the discoverable-paid
+    delivery op carries the exact x-payment-info shape three listed x402scan
+    services use (price in USD dollars + protocols:[{x402:{}}] + payTo); free
+    ops carry security:[] so crawlers don't probe them for a paywall."""
+    monkeypatch.setattr(x402pay, "PAYTO", PAYTO)
+    monkeypatch.setattr(api, "DISCOVERABLE_PAID", ("/v1/delivery/",))
+    code, body = _get("/openapi.json")
+    assert code == 200
+    assert body["openapi"] == "3.1.0"
+    assert body["info"]["title"].startswith("merona")
+    dop = body["paths"]["/v1/delivery/{chain}/{address}"]["get"]
+    pi = dop["x-payment-info"]
+    assert pi["price"] == {"mode": "fixed", "currency": "USD",
+                           "amount": f"{api.DELIVERY_PRICE_USD:g}"}
+    assert pi["protocols"] == [{"x402": {}}]
+    assert pi["payTo"] == PAYTO
+    # free lanes are excluded from paywall probing
+    assert body["paths"]["/v1/trust/evaluate"]["post"]["security"] == []
+    assert body["paths"]["/v1/trust/{chain}/{address}"]["get"]["security"] == []
+
+
+def test_openapi_delivery_marked_free_when_not_discoverable_paid(monkeypatch):
+    """Truthful doc: with no discoverable-paid carve-out the delivery lane is
+    free, so it gets security:[] and NO x-payment-info — the doc never
+    advertises a paywall the deployment isn't running."""
+    monkeypatch.setattr(x402pay, "PAYTO", PAYTO)
+    monkeypatch.setattr(api, "DISCOVERABLE_PAID", ())
+    code, body = _get("/openapi.json")
+    assert code == 200
+    dop = body["paths"]["/v1/delivery/{chain}/{address}"]["get"]
+    assert "x-payment-info" not in dop
+    assert dop["security"] == []
 
 
 def test_delivery_paid_lane_settles_at_delivery_price_end_to_end(

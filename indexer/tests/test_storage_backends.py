@@ -50,9 +50,18 @@ def _snapshot_volume_clean_int(store, snap_dir):
     Postgres (function total(numeric) does not exist)."""
     import csv
 
+    import json
+
     import daily_snapshot as ds
+    # scores v5: the snapshot is facilitator-SCOPED — rows must carry a
+    # registry relayer to be aggregated at all.
+    fac = json.load(open(ds.REGISTRY))["relayers_by_chain"]["base"][0].lower()
     store.commit_range("base", 100, 199,
                        [_row("0xa", 0, amt=1000), _row("0xb", 1, amt=2000)], "t")
+    # commit_range stores facilitator NULL (enrich_relayers fills it later);
+    # set it the way enrichment would so the scoped aggregate sees the rows.
+    store.db.execute(store.q("UPDATE settlements SET facilitator=?"), (fac,))
+    store.db.commit()
     ds.SNAP_DIR = Path(snap_dir)
     p = ds.write_seller_snapshot(store, "2026-07-05", 199)
     with open(p) as f:

@@ -160,6 +160,22 @@ def test_mcp_and_x402(tmp_path, monkeypatch):
     s, b, _ = _req("/mcp.json")
     assert s == 200 and [t["name"] for t in b["tools"]] == [
         "payto_check", "mismatch_feed", "clean_stats", "trust_score"]
+    # the manifest a directory reads must not contradict the free pivot: it
+    # once said "m.Score seller grades paid" (regression guard, 2026-08-16)
+    assert "paid via x402 or API key" not in b["description"]
+    assert "free" in b["description"].lower()
+
+    # public agent card — free, benefit-framed, MUST NOT sit behind the paid
+    # lane's 401 (the exact bug this fixes: agent-discovery crawlers were told
+    # to authenticate by a service that is entirely free)
+    for card_path in ("/v1/agent-card.json", "/v1/agent.json",
+                      "/.well-known/agent.json"):
+        s, b, _ = _req(card_path)
+        assert s == 200, (card_path, s)
+        assert b["pricing"].startswith("free")
+        assert "trust tooling for agents" in b["title"].lower()
+        assert [sk["id"] for sk in b["skills"]] == [
+            "payto_check", "trust_score", "mismatch_feed", "clean_stats"]
     # Glama ownership proof. Contact address only — this file is public, so a
     # regression that put anything else in it would be a leak.
     s, b, _ = _req("/.well-known/glama.json")
@@ -174,7 +190,7 @@ def test_mcp_and_x402(tmp_path, monkeypatch):
     assert "merona" in b["result"]["instructions"]
     assert "trust_score" in b["result"]["instructions"]
     assert b["result"]["serverInfo"]["title"] == \
-        "merona — x402 settlement index"
+        "merona — trust tooling for agents (x402 settlement index)"
     assert b["result"]["serverInfo"]["version"] == "1.2"
     s, b, _ = _mcp("tools/list")
     assert len(b["result"]["tools"]) == 4
@@ -233,12 +249,12 @@ def test_mcp_and_x402(tmp_path, monkeypatch):
     # paid tool via api key
     out = _tool("trust_score", {"chain": "base", "address": SELLER,
                                 "api_key": "sk_live_1"})
-    assert out["grade"] and out["score_version"] == 4
+    assert out["grade"] and out["score_version"] == scores.SCORE_VERSION
 
     # free-for-now default (2026-08-15): keyless, unpaid trust_score is
     # SERVED, with a pricing note pointing at the optional receipts lane
     out = _tool("trust_score", {"chain": "base", "address": SELLER})
-    assert out["grade"] and out["score_version"] == 4
+    assert out["grade"] and out["score_version"] == scores.SCORE_VERSION
     assert out["pricing"].startswith("free — no key, no signup")
     # ...and the REST lane serves keyless+unpaid too, same note
     s, b, _ = _req(f"/v1/trust/base/{SELLER}")

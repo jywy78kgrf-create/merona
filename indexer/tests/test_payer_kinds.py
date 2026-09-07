@@ -187,7 +187,7 @@ def test_failed_batch_leaves_payers_unchecked_then_resumes(tmp_path, monkeypatch
     _no_sleep(monkeypatch)
     _set_registry(tmp_path, monkeypatch)
     s = Store(tmp_path / "t.sqlite")
-    ins = s._settlement_insert_sql(with_facilitator=True)
+    ins = s._settlement_insert_sql(with_facilitator=True, with_nonce=False)
     p1, p2 = "0x" + "11" * 20, "0x" + "22" * 20
     _seed_settlement(s, ins, "0xtx1", p1, "0xseller", RELAYER, 100)
     _seed_settlement(s, ins, "0xtx2", p2, "0xseller", RELAYER, 101)
@@ -220,7 +220,7 @@ def test_cap_respected_and_remaining_count_logged(tmp_path, monkeypatch, capsys)
     _no_sleep(monkeypatch)
     _set_registry(tmp_path, monkeypatch)
     s = Store(tmp_path / "t.sqlite")
-    ins = s._settlement_insert_sql(with_facilitator=True)
+    ins = s._settlement_insert_sql(with_facilitator=True, with_nonce=False)
     payers = [f"0x{i:040x}" for i in range(10)]
     for i, p in enumerate(payers):
         _seed_settlement(s, ins, f"0xtx{i}", p, "0xseller", RELAYER, 100 + i)
@@ -247,7 +247,7 @@ def test_only_registry_scoped_payers_are_checked(tmp_path, monkeypatch):
     _no_sleep(monkeypatch)
     _set_registry(tmp_path, monkeypatch)
     s = Store(tmp_path / "t.sqlite")
-    ins = s._settlement_insert_sql(with_facilitator=True)
+    ins = s._settlement_insert_sql(with_facilitator=True, with_nonce=False)
     in_scope = "0x" + "aa" * 19 + "01"
     out_of_scope = "0x" + "bb" * 19 + "02"
     _seed_settlement(s, ins, "0xtx-in", in_scope, "0xseller", RELAYER, 100)
@@ -312,7 +312,7 @@ def test_payer_kind_counts(tmp_path):
 def test_dashboard_metrics_carries_payer_kinds(tmp_path, monkeypatch):
     s = Store(tmp_path / "t.sqlite")
     monkeypatch.setattr(daily_snapshot, "REGISTRY", _set_registry(tmp_path, monkeypatch))
-    ins = s._settlement_insert_sql(with_facilitator=True)
+    ins = s._settlement_insert_sql(with_facilitator=True, with_nonce=False)
     p1, p2, p3 = ("0x" + "aa" * 19 + "01", "0x" + "aa" * 19 + "02",
                   "0x" + "aa" * 19 + "03")
     _seed_settlement(s, ins, "0xtx1", p1, "0xseller", RELAYER, 100)

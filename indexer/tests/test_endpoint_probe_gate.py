@@ -151,14 +151,19 @@ def test_day_based_rates_and_confidence_gate(tmp_path):
             "endpoint_url": url, "seller_wallet": None, "network": "base",
             "http_status": status, "latency_ms": 100, "valid_402": v402}, now)
 
-    # young origin: 2 days, each day one 400 then one valid 402 (escalation)
-    for day in ("2026-08-04", "2026-08-05"):
+    # young origin: 2 days, each day one 400 then one valid 402 (escalation).
+    # Dated relative to today: _window_floor() trails WALL-CLOCK today (not
+    # the compute as-of date), so fixed literal dates rot out of the window
+    # as real time passes — this test failed for the first time on
+    # 2026-08-20, when 2026-08-04/05 aged beyond the 14-day floor.
+    from datetime import date, timedelta
+    for day in ((date.today() - timedelta(days=1)).isoformat(),
+                date.today().isoformat()):
         liveness(day, o + "/v1/m/0", 400, False)
         liveness(day, o + "/v1/m/148", 402, True)
     # week-old origin: MIN_LETTER_DAYS days -> provisional letter
     # mature origin: MIN_MATURE_DAYS days -> verified letter
     # (dated backwards from today so every day lands inside the window)
-    from datetime import date, timedelta
     for i in range(scores.MIN_LETTER_DAYS):
         d = (date.today() - timedelta(days=i)).isoformat()
         liveness(d, "https://week.example/p", 402, True)

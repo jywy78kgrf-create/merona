@@ -46,6 +46,7 @@ BALANCE_THRESH = float(os.environ.get("WASH_BALANCE_THRESH", "0.05"))
 BALANCE_MIN_USD = float(os.environ.get("WASH_BALANCE_MIN_USD", "100"))
 MAX_CYCLES = int(os.environ.get("WASH_CYCLE_MAX", "5000"))
 MAX_SCC_ENUM = int(os.environ.get("WASH_SCC_ENUM_MAX", "4000"))
+ON_CYCLE_MAX = int(os.environ.get("WASH_ON_CYCLE_MAX", "20000"))   # warn-row cap
 
 
 def params() -> dict:
@@ -259,7 +260,36 @@ def record(store, date: str, res: dict, measured_at: str) -> None:
         "params": {**res["params"],
                    "ratios": {w: res["balanced"].get(w) for w in flagged},
                    "notes": res["notes"]}}, measured_at)
+    # v5 (H7): on-cycle but NOT balanced — the warn set. Published as a
+    # warn on the score (no penalty): a ring that retains a few % per hop
+    # evades the balance flag by design, and a reader deserves to see the
+    # structure even when the detector does not convict.
+    warn = sorted(w for w in res["cycle_wallets"] if w not in res["flagged"])
+    store.record_wash_cycle(date, ch, "on_cycle", {
+        "length": None, "wallets": warn[:ON_CYCLE_MAX],
+        "float_usd": None, "minted_usd": None,
+        "params": {**res["params"], "n_on_cycle": len(warn),
+                   "truncated": len(warn) > ON_CYCLE_MAX}}, measured_at)
     store.db.commit()
+
+
+def load_on_cycle(store) -> set:
+    """{(chain, wallet)} on a cycle but not balance-flagged, from the latest
+    pass (warn only; scores.py surfaces it, never penalises on it)."""
+    try:
+        d = store.db.execute(
+            "SELECT MAX(measured_date) FROM wash_cycles").fetchone()[0]
+        if not d:
+            return set()
+        out: set = set()
+        for ch, wallets in store.db.execute(store.q(
+                "SELECT chain, wallets FROM wash_cycles "
+                "WHERE measured_date=? AND cycle_id='on_cycle'"), (d,)):
+            for w in json.loads(wallets):
+                out.add((ch, w))
+        return out
+    except Exception:
+        return set()
 
 
 def load_flagged(store) -> tuple[dict, str | None, dict | None]:

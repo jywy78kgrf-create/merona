@@ -129,3 +129,61 @@ def test_write_flag_publishes_row(tmp_path, monkeypatch):
                        "WHERE measured_date='2026-07-30'").fetchone()
     assert got == ("solana", 4.0)
     s.close()
+
+
+# --- reciprocal-pair scan: distinct-pairs rewrite (2026-08-31, the fix EVM got
+# on 08-27 that this Solana twin never received; the row-level self-join here
+# began timing out once the backfill pushed the table past ~4M rows) ----------
+
+def _ins_recip(store, triples):
+    """triples: (seller, payer, block). One settlement row each."""
+    rows = [dict(tx_hash=f"r{i}", log_index=0, chain="solana", token="usdc",
+                 payer=p, seller=s, amount=1_000_000,
+                 block_number=b, block_timestamp=1730000000 + b)
+            for i, (s, p, b) in enumerate(triples)]
+    blocks = [b for (_s, _p, b) in triples]
+    store.commit_range("solana", min(blocks), max(blocks) + 1, rows, "r")
+    store.db.commit()
+
+
+def test_reciprocal_solana_finds_pair_not_onedirectional_case_preserved(tmp_path):
+    s = Store(tmp_path / "sol.sqlite")
+    A = "AaWaLLeT1111111111111111111111111111111aa"   # mixed case (base58)
+    B = "BbWaLLeT2222222222222222222222222222222bb"
+    _ins_recip(s, [
+        (A, B, 1001),          # A <- B
+        (B, A, 1002),          # B <- A   => reciprocal pair
+        ("Cc333", "Dd444", 1003),   # one-directional only -> not flagged
+        ("Ee555", "Ee555", 1004),   # self-pay -> excluded by seller<>payer
+    ])
+    out = W._reciprocal_solana(s, 0)
+    assert out == {A, B}                       # exact case preserved, no lowering
+    assert A.lower() not in out and B.lower() not in out
+    s.close()
+
+
+def test_reciprocal_solana_multiplicity_does_not_matter(tmp_path):
+    """The load-bearing claim of the rewrite: many duplicate rows of the same
+    directed pair yield the IDENTICAL result as the old row-level self-join."""
+    s = Store(tmp_path / "sol.sqlite")
+    A, B = "Aone", "Btwo"
+    triples = [(A, B, 1001 + i) for i in range(20)] + [(B, A, 1100)]
+    _ins_recip(s, triples)
+    out = W._reciprocal_solana(s, 0)
+    assert out == {A, B}
+    s.close()
+
+
+def test_reciprocal_solana_respects_witnessed_floor(tmp_path):
+    s = Store(tmp_path / "sol.sqlite")
+    A, B = "Alo", "Blo"
+    F, G = "Fhi", "Ghi"
+    _ins_recip(s, [
+        (A, B, 50),            # one leg below floor -> pair NOT flagged
+        (B, A, 150),
+        (F, G, 150),           # both legs above floor -> flagged
+        (G, F, 151),
+    ])
+    out = W._reciprocal_solana(s, 100)
+    assert out == {F, G}
+    s.close()

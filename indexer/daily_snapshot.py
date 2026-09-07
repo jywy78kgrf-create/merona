@@ -18,7 +18,9 @@ from __future__ import annotations
 import csv
 import json
 import os
+import signal
 import sys
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -65,6 +67,100 @@ def utc_date() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
+def snapshot_date() -> str:
+    """The UTC date to stamp tonight's snapshot dir with.
+
+    Defaults to today (utc_date()). X402_SNAPSHOT_DATE overrides it — the
+    recovery valve for the one case where a hung/late run slips past 00:00 UTC
+    and would otherwise write TOMORROW's snapshot, leaving a one-row hole where
+    today's should be (the 2026-08-26 hang's failure mode). Set it to the
+    intended UTC date (YYYY-MM-DD) and the run writes that dir instead, so a
+    late-but-faithful snapshot lands in the right slot. The date is validated
+    STRICTLY — a typo must never silently mis-date immutable history — and can
+    never POST-DATE: a future date is refused. (Writing over a date that already
+    has a snapshot_meta.json is separately impossible: write_seller_snapshot
+    refuses to overwrite, and main() skips an already-captured date.)
+    """
+    override = os.environ.get("X402_SNAPSHOT_DATE", "").strip()
+    if not override:
+        return utc_date()
+    try:
+        d = datetime.strptime(override, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise SystemExit(
+            f"X402_SNAPSHOT_DATE={override!r} is not a valid YYYY-MM-DD date; "
+            f"refusing to stamp a snapshot with it.")
+    # Require the CANONICAL zero-padded form — strptime accepts '2026-8-26', but
+    # that would create a dir that doesn't match the '2026-08-26' the rest of the
+    # series uses, silently forking the timeline.
+    if d.strftime("%Y-%m-%d") != override:
+        raise SystemExit(
+            f"X402_SNAPSHOT_DATE={override!r} must be canonical zero-padded "
+            f"YYYY-MM-DD (e.g. {d.strftime('%Y-%m-%d')}); refusing.")
+    today = datetime.now(timezone.utc).date()
+    if d.date() > today:
+        raise SystemExit(
+            f"X402_SNAPSHOT_DATE={override} is in the future (today is {today} "
+            f"UTC); refusing to post-date immutable history.")
+    print(f"[snapshot] date OVERRIDE via X402_SNAPSHOT_DATE: writing {override} "
+          f"(UTC today is {today}) — recovery valve for a run that slipped the "
+          f"date boundary.", file=sys.stderr)
+    return override
+
+
+class TimeBudgetExceeded(Exception):
+    """A chain's index step ran past its wall-clock ceiling (see time_budget)."""
+
+
+# Per-chain wall-clock budget for the best-effort index steps (Solana, the
+# additive EVM chains, Permit2), via SIGALRM. DISABLED BY DEFAULT (0 = no-op),
+# deliberately: the 2026-08-26 postmortem showed BOTH "RPC hangs" were actually
+# dead Postgres sockets (fixed at the transport layer — see PostgresStore's
+# keepalives), and the budget's one real firing that night did active damage:
+# SIGALRM landed mid-psycopg-write during the Solana step, left the connection
+# out of sync, and every later query died with "another command is already in
+# progress" — the whole run failed at 19:19 UTC. A signal that can interrupt a
+# DB driver mid-protocol is not a safe default. Kept as an OPT-IN escape hatch
+# for a genuinely wedged RPC walk (set the env var), until replaced by the
+# right design: cooperative deadline checks at subrange/relayer boundaries,
+# where nothing is mid-write. If a budget does trip, the except-handlers below
+# now roll the DB connection back so a poisoned transaction can't cascade.
+CHAIN_BUDGET_SEC = int(os.environ.get("X402_CHAIN_BUDGET_SEC", "0"))
+# Base's own opt-in ceiling: aborts LOUDLY (exit 1) rather than being skipped —
+# committed ranges are durable, the next run resumes from the frontier.
+BASE_BUDGET_SEC = int(os.environ.get("X402_BASE_BUDGET_SEC", "0"))
+
+
+@contextmanager
+def time_budget(seconds: float, label: str):
+    """Wall-clock ceiling for a block of RPC-walking work, via SIGALRM.
+
+    Unix main-thread only (the nightly is exactly that). A non-positive budget,
+    or a platform/thread without SIGALRM, runs the block unbounded (no-op) — the
+    behavior before this guard existed. Always restores the previous handler and
+    disarms the timer on exit, even if the block raises.
+    """
+    if seconds <= 0 or not hasattr(signal, "SIGALRM"):
+        yield
+        return
+
+    def _fire(signum, frame):
+        raise TimeBudgetExceeded(f"{label}: exceeded {seconds:g}s wall-clock budget")
+
+    try:
+        prev = signal.signal(signal.SIGALRM, _fire)
+    except ValueError:
+        # signal only works on the main thread; off it, run unbounded.
+        yield
+        return
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, prev)
+
+
 def last_snapshot_chain_heads(snap_dir: Path = SNAP_DIR) -> dict:
     """Per-chain max indexed block from the most recent COMMITTED snapshot.
 
@@ -84,6 +180,23 @@ def last_snapshot_chain_heads(snap_dir: Path = SNAP_DIR) -> dict:
             if isinstance(v, dict) and isinstance(v.get("max_block"), int)}
 
 
+def _skip_polygon_tonight() -> bool:
+    wd = os.environ.get("X402_POLYGON_WEEKDAY")
+    if wd is None or wd == "":
+        return False
+    try:
+        keep = int(wd) % 7
+    except ValueError:
+        return False
+    today = datetime.now(timezone.utc).weekday()
+    if today != keep:
+        print(f"[snapshot:polygon] weekly schedule (X402_POLYGON_WEEKDAY={keep}): "
+              f"skipped tonight (weekday {today}); rows carry forward",
+              file=sys.stderr)
+        return True
+    return False
+
+
 def bootstrap_start_block(store, chain, end: int, snapshot_heads: dict) -> int:
     """Start block for `chain`'s EIP-3009 index.
 
@@ -101,6 +214,15 @@ def bootstrap_start_block(store, chain, end: int, snapshot_heads: dict) -> int:
         print(f"[snapshot:{chain.name}] RECOVERY: fresh DB but committed "
               f"snapshots exist — resuming from block {boot} (last snapshot "
               f"head {anchor}); no gap.", file=sys.stderr)
+        # M10: a recovery restarts LIFETIME aggregates from `boot` — every
+        # cumulative figure after this is smaller than the pre-wipe series
+        # and must never be read as a decline. Recorded in meta and surfaced
+        # in every later snapshot's coverage_start (build_coverage_start).
+        store.set_meta(f"recovery_{chain.name}", json.dumps({
+            "resumed_from_block": boot, "last_snapshot_head": int(anchor),
+            "at": datetime.now(timezone.utc).isoformat(),
+            "note": "fresh DB resumed from the last snapshot head; "
+                    "cumulative aggregates restart here"}))
     else:
         boot = end - chain.bootstrap_lookback_blocks
         print(f"[snapshot:{chain.name}] first run: seeding "
@@ -132,6 +254,12 @@ def build_coverage_start(store: Store) -> dict:
         if sb is not None or ca is not None:
             cs[ch.name] = {"start_block": int(sb) if sb is not None else None,
                            "created_at": ca}
+            rec = store.get_meta(f"recovery_{ch.name}")
+            if rec:
+                try:
+                    cs[ch.name]["recovery"] = json.loads(rec)
+                except Exception:
+                    cs[ch.name]["recovery"] = {"raw": str(rec)[:200]}
     return cs
 
 
@@ -184,16 +312,48 @@ def _witnessed_filter(store: Store) -> str:
             " ELSE 0 END")
 
 
+def _scoped_filter(store: Store) -> str:
+    """SQL fragment restricting settlements to registry-relayer facilitators,
+    per chain (EVM lowercased, Solana case-preserved — same as the wash
+    helpers). Empty string when no registry can be read, in which case the
+    snapshot meta says so (aggregates_scope) rather than silently widening."""
+    try:
+        by_chain = json.load(open(REGISTRY)).get("relayers_by_chain", {})
+    except Exception:
+        by_chain = {}
+    parts = []
+    for ch, rel in sorted(by_chain.items()):
+        if not rel:
+            continue
+        addrs = list(rel) if ch == "solana" else [a.lower() for a in rel]
+        lit = ",".join("'" + a.replace("'", "") + "'" for a in addrs)
+        parts.append(f"(chain='{ch}' AND facilitator IN ({lit}))")
+    return (" AND (" + " OR ".join(parts) + ") ") if parts else ""
+
+
 def write_seller_snapshot(store: Store, snapshot_date: str, head: int,
                           finalized_heights: dict | None = None,
                           canary: dict | None = None) -> Path:
     out_dir = SNAP_DIR / snapshot_date
     out_dir.mkdir(parents=True, exist_ok=True)
     sellers_csv = out_dir / "seller_aggregates.csv"
-    if sellers_csv.exists():
+    payers_csv_final = out_dir / "payer_aggregates.csv"
+    meta_path = out_dir / "snapshot_meta.json"
+    # snapshot_meta.json is the COMPLETION MARKER: it is written last, after
+    # every file promoted cleanly. Its presence — not the CSVs' — is what
+    # "this snapshot exists" means. (2026-08-22: ENOSPC killed the seller CSV
+    # at exactly 512KiB, the run carried on, and a 3.5%-of-a-snapshot stump
+    # was published as #47 because the old guard checked the CSV.)
+    if meta_path.exists():
         raise FileExistsError(
             f"snapshot for {snapshot_date} already exists — refusing to "
-            f"overwrite immutable history: {sellers_csv}")
+            f"overwrite immutable history: {meta_path}")
+    # CSVs present WITHOUT meta are debris from a failed attempt — clear them
+    # so this attempt starts clean instead of appending confusion.
+    for stale in (sellers_csv, payers_csv_final,
+                  *out_dir.glob("*.part")):
+        if stale.exists():
+            stale.unlink()
     # group per (chain, seller) so a wallet active on both chains stays split.
     # The Permit2 (non-USDC) labels are EXCLUDED here: they span many tokens with
     # different decimals, so a single `volume` base-unit sum would be meaningless.
@@ -205,37 +365,100 @@ def write_seller_snapshot(store: Store, snapshot_date: str, head: int,
     # indexer observed live, and stay git-committable in size; the
     # reconstructed history lives in the DB (externally verifiable, never
     # re-snapshotted). The public anchors only ever attest this regime.
+    # THE snapshot aggregation below is a full GROUP BY over settlements with
+    # COUNT(DISTINCT payer); its cost grows with the table and just jumped as
+    # recovered Solana rows landed. It MUST run under the bounded publish
+    # timeout, not the role default (~2min): the 2026-08-28 run reached here on
+    # a connection the Solana step's _db_recover had reconnected (resetting the
+    # earlier publish SET back to the default), and the aggregate was cancelled
+    # mid-snapshot (QueryCanceled). Set our own timeout, committed so a later
+    # rollback can't revert it — same guard the publish/wash passes use.
+    # Bounded, never unbounded: an unbounded query here risks systemd's
+    # TimeoutStartSec wall killing the whole run (the 2026-08-13 lesson).
+    if store.PH == "%s":
+        try:
+            store.db.execute(
+                f"SET statement_timeout='{PUBLISH_STATEMENT_TIMEOUT_MS}'")
+            store.db.commit()
+        except Exception:
+            store.db.rollback()
     wf = _witnessed_filter(store)
-    rows = store.db.execute(
-        r"SELECT chain, seller, COUNT(*) tx_count, COUNT(DISTINCT payer) unique_payers, "
-        rf"{store.volume_agg()} volume, MIN(block_timestamp) first_ts, "
-        r"MAX(block_timestamp) last_ts, "
-        r"SUM(CASE WHEN payer=seller THEN 1 ELSE 0 END) self_pay_tx "
-        r"FROM settlements WHERE chain NOT LIKE '%\_permit2' ESCAPE '\' "
-        + wf +
-        # Deterministic tiebreak (chain, seller) so equal-volume rows always
-        # sort identically -> the anchored seller_aggregates.csv is byte-for-byte
-        # reproducible by anyone re-deriving it (audit LB-9 / snapshot integrity).
-        r" GROUP BY chain, seller ORDER BY volume DESC, chain, seller").fetchall()
+    # ONE UNIVERSE (red-team H5, scores v5): the seller/payer aggregates —
+    # and so every trust score — cover only settlements whose facilitator is
+    # a registry relayer for that chain, the same scope every wash detector
+    # runs on. Before this, anyone could submit their own EIP-3009 transfers
+    # (gas only) and be scored on rows no detector ever screened. Chains
+    # with no registry are not scorable and are not in the file.
+    sf = _scoped_filter(store)
+    scope_note = ("facilitator in relayer registry, per chain" if sf
+                  else "UNSCOPED — no registry available")
+
+    def _seller_rows(scope_sql: str):
+        return store.db.execute(
+            r"SELECT chain, seller, COUNT(*) tx_count, COUNT(DISTINCT payer) unique_payers, "
+            rf"{store.volume_agg()} volume, MIN(block_timestamp) first_ts, "
+            r"MAX(block_timestamp) last_ts, "
+            r"SUM(CASE WHEN payer=seller THEN 1 ELSE 0 END) self_pay_tx "
+            r"FROM settlements WHERE chain NOT LIKE '%\_permit2' ESCAPE '\' "
+            + wf + scope_sql +
+            # Deterministic tiebreak (chain, seller) so equal-volume rows always
+            # sort identically -> the anchored seller_aggregates.csv is byte-for-byte
+            # reproducible by anyone re-deriving it (audit LB-9 / snapshot integrity).
+            r" GROUP BY chain, seller ORDER BY volume DESC, chain, seller").fetchall()
+
+    # THE SNAPSHOT IS NEVER LOST TO THE SCOPED AGGREGATE (2026-09-02): the
+    # v5 facilitator filter is new SQL against a 37M-row table. If it is
+    # cancelled by the bounded statement timeout, or fails for any reason,
+    # fall back to the pre-v5 unscoped aggregate for tonight and say so in
+    # snapshot_meta (aggregates_scope) — a snapshot with an honest scope
+    # note beats a missing day. Scores that night read the note's meaning
+    # from the docs; the next clean night is scoped again.
+    try:
+        rows = _seller_rows(sf)
+    except Exception as e:
+        print(f"[snapshot] SCOPED seller aggregate failed "
+              f"({type(e).__name__}: {str(e)[:120]}) — falling back to the "
+              f"unscoped aggregate for this snapshot", file=sys.stderr)
+        try:
+            store.db.rollback()
+        except Exception:
+            pass
+        if store.PH == "%s":
+            try:
+                store.db.execute(
+                    f"SET statement_timeout='{PUBLISH_STATEMENT_TIMEOUT_MS}'")
+                store.db.commit()
+            except Exception:
+                store.db.rollback()
+        sf = ""
+        scope_note = (f"UNSCOPED — scoped aggregate failed tonight "
+                      f"({type(e).__name__}); pre-v5 universe")
+        rows = _seller_rows(sf)
     # top single-payer settlement count per seller (v4.2 concentration input):
     # same filters, per-payer counts rolled up to a max. A seller whose volume
     # is one counterparty must not wear an A on breadth it doesn't have.
     top_rows = store.db.execute(
         r"SELECT chain, seller, MAX(c) FROM (SELECT chain, seller, payer, "
         r"COUNT(*) c FROM settlements WHERE chain NOT LIKE '%\_permit2' "
-        r"ESCAPE '\' " + wf +
+        r"ESCAPE '\' " + wf + sf +
         r" GROUP BY chain, seller, payer) t GROUP BY chain, seller").fetchall()
     top_by = {(r[0], r[1]): int(r[2] or 0) for r in top_rows}
     # Normalize the volume column (SQLite total()->REAL, Postgres SUM->Decimal) to
     # a clean integer so snapshots stay byte-identical across backends.
     rows = [(*r[:4], store._norm_vol(r[4]), *r[5:],
              top_by.get((r[0], r[1]), 0)) for r in rows]
-    with open(sellers_csv, "w", newline="") as f:
+    # Write-to-.part + fsync + verify + promote: a short write (full disk,
+    # killed process) must never leave a truncated file under the real name.
+    sellers_part = sellers_csv.with_name(sellers_csv.name + ".part")
+    with open(sellers_part, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["chain", "seller", "tx_count", "unique_payers",
                     "volume_base_units", "first_ts", "last_ts", "self_pay_tx",
                     "top_payer_tx"])
         w.writerows(rows)
+        f.flush()
+        os.fsync(f.fileno())
+    _verify_csv_rows(sellers_part, expected_rows=len(rows))
 
     # PAYER side of the same ledger. Sellers are scored on how many distinct
     # payers they attract; payers are scored on how many distinct sellers they
@@ -243,14 +466,14 @@ def write_seller_snapshot(store: Store, snapshot_date: str, head: int,
     # separable from a power user, since both have a high tx_count. Written
     # into the snapshot (not derived later) so payer scores are re-derivable
     # from the anchored file, exactly like seller scores.
-    payers_csv = out_dir / "payer_aggregates.csv"
+    payers_csv = payers_csv_final.with_name(payers_csv_final.name + ".part")
     prows = store.db.execute(
         r"SELECT chain, payer, COUNT(*) tx_count, COUNT(DISTINCT seller) "
         rf"unique_sellers, {store.volume_agg()} volume, "
         r"MIN(block_timestamp) first_ts, MAX(block_timestamp) last_ts, "
         r"SUM(CASE WHEN payer=seller THEN 1 ELSE 0 END) self_pay_tx "
         r"FROM settlements WHERE chain NOT LIKE '%\_permit2' ESCAPE '\' "
-        + wf +
+        + wf + sf +
         r" GROUP BY chain, payer ORDER BY volume DESC, chain, payer").fetchall()
     prows = [(*r[:4], store._norm_vol(r[4]), *r[5:]) for r in prows]
     with open(payers_csv, "w", newline="") as f:
@@ -258,6 +481,9 @@ def write_seller_snapshot(store: Store, snapshot_date: str, head: int,
         w.writerow(["chain", "payer", "tx_count", "unique_sellers",
                     "volume_base_units", "first_ts", "last_ts", "self_pay_tx"])
         w.writerows(prows)
+        f.flush()
+        os.fsync(f.fileno())
+    _verify_csv_rows(payers_csv, expected_rows=len(prows))
     meta = {
         "snapshot_date": snapshot_date,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -266,6 +492,9 @@ def write_seller_snapshot(store: Store, snapshot_date: str, head: int,
                        "chains (Base, Polygon, Avalanche, Optimism, Arbitrum) via "
                        "EIP-3009, Solana via SPL transfer from a facilitator "
                        "relayer. Superset of facilitator-scoped x402."),
+        # scores v5: the aggregates files are facilitator-SCOPED (registry
+        # relayers only), one universe with the wash detectors.
+        "aggregates_scope": scope_note,
         "base": store.stats("base"),
         "polygon": store.stats("polygon"),
         "avalanche": store.stats("avalanche"),
@@ -286,8 +515,35 @@ def write_seller_snapshot(store: Store, snapshot_date: str, head: int,
         "coverage_fingerprint": build_coverage_fingerprint(
             store, finalized_heights, canary),
     }
-    (out_dir / "snapshot_meta.json").write_text(json.dumps(meta, indent=2))
+    # Promote in dependency order; meta goes ABSOLUTELY LAST — it is the
+    # completion marker every consumer (the site's snapshot count, the
+    # already-captured guard, the anchor step) keys on.
+    os.replace(sellers_part, sellers_csv)
+    os.replace(payers_csv, payers_csv_final)
+    meta_part = meta_path.with_name(meta_path.name + ".part")
+    with open(meta_part, "w") as f:
+        f.write(json.dumps(meta, indent=2))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(meta_part, meta_path)
     return sellers_csv
+
+
+def _verify_csv_rows(path: Path, expected_rows: int) -> None:
+    """A written aggregate file must contain exactly header + expected rows
+    and end in a newline. Anything else is a short/corrupt write — raise so
+    the run FAILS here, loudly, instead of publishing a stump (2026-08-22)."""
+    with open(path, "rb") as f:
+        data_tail = b""
+        n = 0
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            n += chunk.count(b"\n")
+            data_tail = chunk[-1:]
+    if n != expected_rows + 1 or data_tail != b"\n":
+        raise IOError(
+            f"snapshot export verification failed for {path}: "
+            f"{n} lines written, {expected_rows + 1} expected"
+            f"{'' if data_tail == chr(10).encode() else ' (no trailing newline — truncated write)'}")
 
 
 def index_evm_best_effort(store: Store, chain, snapshot_heads: dict,
@@ -336,6 +592,36 @@ def index_evm_best_effort(store: Store, chain, snapshot_heads: dict,
     except Exception as e:
         print(f"[snapshot] {chain.name} index step error (Base snapshot "
               f"unaffected): {e}", file=sys.stderr)
+        _db_recover(store)
+
+
+def _db_recover(store: Store) -> None:
+    """Best-effort: put the DB connection back in a usable state after an
+    exception that may have interrupted a statement mid-protocol (a SIGALRM
+    budget trip, a keepalive-detected dead socket). A plain rollback clears an
+    aborted transaction; if even that fails the connection is broken beyond
+    salvage and the NEXT query will raise loudly rather than hang — which the
+    per-section isolation handles. Never raises. (2026-08-26 19:19 UTC: a
+    budget signal mid-write left psycopg with 'another command is already in
+    progress' and every subsequent section died; this is that lesson.)
+
+    Escalation: if even rollback fails, the connection itself is dead (a
+    keepalive-detected peer loss, a pooler culling a long session) — swap in
+    a fresh one via Store.reconnect() so one connection death costs one
+    errored section, not every remaining section of the night. Uncommitted
+    work is lost, which is safe here: every write path commits per batch and
+    resumes from its ledger/cursor."""
+    try:
+        store.db.rollback()
+        return
+    except Exception:
+        pass
+    try:
+        if store.reconnect():
+            print("[snapshot] DB connection was dead — reconnected; resuming "
+                  "from last committed state", file=sys.stderr)
+    except Exception:
+        pass
 
 
 def index_permit2_best_effort(store: Store, chain) -> None:
@@ -374,6 +660,7 @@ def index_permit2_best_effort(store: Store, chain) -> None:
     except Exception as e:
         print(f"[snapshot] {chain.name} permit2 step error (Base snapshot "
               f"unaffected): {e}", file=sys.stderr)
+        _db_recover(store)
 
 
 def permit2_summary(store: Store) -> dict:
@@ -634,20 +921,31 @@ def build_instr_metrics(store: Store) -> dict:
     except Exception:
         pass
 
-    # Clean numbers: latest wash-filtered per-chain totals
+    # Clean numbers: latest wash-filtered totals PER CHAIN — same shape as
+    # build_dashboard_metrics' clean attach (2026-08-15): a global
+    # MAX(measured_date) here dropped polygon whenever its clean pass failed
+    # a night while the others recorded, and the hero pie lost its purple
+    # slice even though the chain had a perfectly good previous-night row.
+    # Each chain's own newest row, bounded by the same 8-day staleness floor;
+    # per-chain "asof" keeps a lagging row auditable. Top-level "date" stays
+    # the newest of the included rows (prior consumer contract).
     try:
-        d = store.db.execute(
-            "SELECT MAX(measured_date) FROM clean_metrics").fetchone()[0]
-        if d:
-            cm = {}
-            for ch, cn, cv, ex, fl in store.db.execute(store.q(
-                    "SELECT chain, clean_settlements, clean_volume_usd, "
-                    "excluded_settlements, flagged_sellers FROM clean_metrics "
-                    "WHERE measured_date=?"), (d,)).fetchall():
-                cm[ch] = {"settlements": cn, "volume_usd": cv,
-                          "excluded": ex, "flagged_sellers": fl}
-            if cm:
-                out["clean"] = {"date": d, **cm}
+        stale_floor = (datetime.now(timezone.utc).date()
+                       - timedelta(days=8)).isoformat()
+        cm = {}
+        newest = None
+        for ch, md, cn, cv, ex, fl in store.db.execute(store.q(
+                "SELECT chain, measured_date, clean_settlements, "
+                "clean_volume_usd, excluded_settlements, flagged_sellers "
+                "FROM clean_metrics cm WHERE measured_date = "
+                "(SELECT MAX(measured_date) FROM clean_metrics "
+                " WHERE chain = cm.chain) AND measured_date >= ?"),
+                (stale_floor,)).fetchall():
+            cm[ch] = {"settlements": cn, "volume_usd": cv,
+                      "excluded": ex, "flagged_sellers": fl, "asof": md}
+            newest = md if newest is None else max(newest, md)
+        if cm:
+            out["clean"] = {"date": newest, **cm}
     except Exception:
         pass
 
@@ -665,9 +963,19 @@ def build_instr_metrics(store: Store) -> dict:
     # New key (clean_series_daily) so a stale cumulative payload can never
     # feed a chart that now expects daily deltas.
     try:
-        cutoff = max((datetime.now(timezone.utc).date()
-                      - timedelta(days=31)).isoformat(),
-                     CLEAN_SERIES_SINCE)
+        window_start = max((datetime.now(timezone.utc).date()
+                             - timedelta(days=31)).isoformat(),
+                            CLEAN_SERIES_SINCE)
+        # Query one extra day before window_start to seed the first day's
+        # delta (each point needs the prior night's cumulative) — but never
+        # before CLEAN_SERIES_SINCE, since a pre-cutover baseline would
+        # diff old-methodology against new and reintroduce the restatement
+        # cliff this whole series exists to hide. Without this, the rolling
+        # 31-day floor silently drops window_start's own delta once
+        # window_start advances past CLEAN_SERIES_SINCE (as of 2026-09-02).
+        cutoff = max(CLEAN_SERIES_SINCE,
+                     (datetime.strptime(window_start, "%Y-%m-%d")
+                      - timedelta(days=1)).strftime("%Y-%m-%d"))
         rows_by_chain: dict = {}
         for ch, md, cv in store.db.execute(store.q(
                 "SELECT chain, measured_date, clean_volume_usd FROM "
@@ -678,9 +986,21 @@ def build_instr_metrics(store: Store) -> dict:
         for ch, rows in rows_by_chain.items():
             pts = []
             for (pd, pv), (md, cv) in zip(rows, rows[1:]):
-                # negative deltas (restatements, backfills) clamp to zero —
-                # a correction is not negative commerce
-                pts.append({"d": md, "v": round(max(0.0, cv - pv), 2)})
+                pt = {"d": md, "v": round(max(0.0, cv - pv), 2)}
+                # (L5) a missed night folds two days into one bar — say so
+                # rather than let the taller bar read as a busier day; and a
+                # restatement is a correction, not negative commerce: clamp
+                # to zero AND label it, so the flat bar isn't read as a lull.
+                try:
+                    gap = (datetime.strptime(str(md)[:10], "%Y-%m-%d")
+                           - datetime.strptime(str(pd)[:10], "%Y-%m-%d")).days
+                except Exception:
+                    gap = 1
+                if gap > 1:
+                    pt["days"] = gap
+                if cv < pv:
+                    pt["restated"] = True
+                pts.append(pt)
             if len(pts) >= 2:
                 series[ch] = pts[-30:]
         if series:
@@ -995,14 +1315,38 @@ def build_dashboard_metrics(store: Store) -> dict:
         chains[ch]["payer_kinds"] = entry
 
     try:
-        cd = store.db.execute(
-            "SELECT MAX(measured_date) FROM clean_metrics").fetchone()[0]
-        if cd:
-            for ch, cv in store.db.execute(store.q(
-                    "SELECT chain, clean_volume_usd FROM clean_metrics "
-                    "WHERE measured_date=?"), (cd,)).fetchall():
-                if ch in chains and cv is not None:
-                    chains[ch]["clean_volume_usd"] = float(cv)
+        # PER-CHAIN latest row, not the global MAX(measured_date): the wash
+        # pass is per-chain fault-tolerant (wash.py's clean loop catches and
+        # continues), so one chain can fail a night while the others record.
+        # Under the old global-date read, base succeeding while polygon's
+        # clean pass failed ERASED polygon's clean figure from the published
+        # blob (no row at the new max date) and its card silently fell back
+        # to the raw-volume label — observed live 2026-08-15. clean is
+        # cumulative-as-of-that-night, so yesterday's row understates (never
+        # overstates) the figure and the dashboard's descent guard still
+        # applies; rows older than 8 days are dropped rather than published
+        # as if current. clean_asof makes the row's age auditable downstream.
+        stale_floor = (datetime.now(timezone.utc).date()
+                       - timedelta(days=8)).isoformat()
+        for ch, cv, cn, sn, cd in store.db.execute(store.q(
+                "SELECT chain, clean_volume_usd, clean_settlements, "
+                "scoped_settlements, measured_date "
+                "FROM clean_metrics cm WHERE measured_date = "
+                "(SELECT MAX(measured_date) FROM clean_metrics "
+                " WHERE chain = cm.chain) AND measured_date >= ?"),
+                (stale_floor,)).fetchall():
+            if ch in chains and cv is not None:
+                chains[ch]["clean_volume_usd"] = float(cv)
+                chains[ch]["clean_asof"] = cd
+                # clean-by-COUNT share (the 97% / 19% / 0.005% story). This is
+                # the settlement-count ratio and is deliberately DISTINCT from
+                # the dollar figure above: Base wash is high-count/low-value, so
+                # its count share (~19%) runs far below its volume share (~40%).
+                # Kept as its own field + label so the two are never conflated.
+                if cn is not None and sn:
+                    chains[ch]["clean_settlements"] = int(cn)
+                    # 4 decimals so Polygon's ~0.005% survives (2dp rounds to 0)
+                    chains[ch]["clean_pct"] = round(100.0 * int(cn) / int(sn), 4)
     except Exception:
         # No rollback previously: on Postgres a failed statement here left the
         # transaction ABORTED, and every query below (db_size, rows count,
@@ -1032,7 +1376,9 @@ def build_dashboard_metrics(store: Store) -> dict:
     try:
         rows = store.db.execute("SELECT COUNT(*) FROM settlements").fetchone()[0]
     except Exception:
-        rows = tot_set
+        # (L6) publish nothing rather than a substitute: `rows` is the raw
+        # archive count and tot_set is the scoped count — different numbers.
+        rows = None
         try:
             store.db.rollback()
         except Exception:
@@ -1332,18 +1678,29 @@ def main() -> None:
 
     frontier = store.covered_frontier(CHAIN, start)
     try:
-        run(client, store, max(start, frontier + 1), end)
-    except RpcError as e:
-        if not keyed:
-            raise
-        # A misbehaving keyed endpoint (bad key, exhausted quota) must not
-        # stall the daily accrual. Committed ranges are already durable, so
-        # resume the remainder on the public RPC — slow, but it finishes.
-        print(f"[snapshot] keyed Base RPC failing ({e}); "
-              f"falling back to public RPC", file=sys.stderr)
-        client = ChainClient(PUBLIC_BASE_RPC)
-        frontier = store.covered_frontier(CHAIN, start)
-        run(client, store, max(start, frontier + 1), end)
+        with time_budget(BASE_BUDGET_SEC, "base"):
+            try:
+                run(client, store, max(start, frontier + 1), end)
+            except RpcError as e:
+                if not keyed:
+                    raise
+                # A misbehaving keyed endpoint (bad key, exhausted quota) must not
+                # stall the daily accrual. Committed ranges are already durable, so
+                # resume the remainder on the public RPC — slow, but it finishes.
+                print(f"[snapshot] keyed Base RPC failing ({e}); "
+                      f"falling back to public RPC", file=sys.stderr)
+                client = ChainClient(PUBLIC_BASE_RPC)
+                frontier = store.covered_frontier(CHAIN, start)
+                run(client, store, max(start, frontier + 1), end)
+    except TimeBudgetExceeded as e:
+        # A hung Base RPC can't be silently skipped (its snapshot is the point) —
+        # fail LOUDLY instead of stalling for hours. Committed ranges are durable;
+        # the next run resumes from the frontier. This is the 2026-08-26 hang's
+        # loud counterpart for the primary chain.
+        print(f"[snapshot] ABORT: {e}. Committed ranges are durable; re-run to "
+              f"resume from the frontier.", file=sys.stderr)
+        store.close()
+        sys.exit(1)
 
     # HARD gap check — refuse to snapshot over holes
     max_blk = store.stats(CHAIN)["max_block"]
@@ -1363,33 +1720,57 @@ def main() -> None:
     try:
         from solana_chain import SolanaClient
         import index_solana
-        index_solana.run(SolanaClient(index_solana.DEFAULT_RPC), store)
+        with time_budget(CHAIN_BUDGET_SEC, "solana"):
+            index_solana.run(SolanaClient(index_solana.DEFAULT_RPC), store)
     except Exception as e:
         print(f"[snapshot] Solana index step error (Base snapshot unaffected): {e}",
               file=sys.stderr)
+        _db_recover(store)
 
     # Additive EVM chains (Polygon, Avalanche, Optimism): same EIP-3009 engine
     # as Base, best-effort like Solana — an RPC issue on any never blocks the
-    # Base snapshot. Each keeps its own per-chain gap ledger.
+    # Base snapshot. Each keeps its own per-chain gap ledger AND its own
+    # wall-clock budget: a hung RPC on one chain is skipped, not fatal (the
+    # 2026-08-26 Polygon 14h-hang class).
     for _chain in ADDITIVE_EVM_CHAINS:
-        index_evm_best_effort(store, _chain, snapshot_heads, finalized_heights)
+        # D1 (2026-09-02): Polygon's index step is the 14h-hang class and its
+        # x402 share is ~0.005% by count. X402_POLYGON_WEEKDAY=<0-6> (Mon=0)
+        # runs it on that weekday only; unset = every night (unchanged).
+        if _chain is POLYGON and _skip_polygon_tonight():
+            continue
+        try:
+            with time_budget(CHAIN_BUDGET_SEC, _chain.name):
+                index_evm_best_effort(store, _chain, snapshot_heads,
+                                      finalized_heights)
+        except TimeBudgetExceeded as e:
+            print(f"[snapshot] {_chain.name} index step timed out "
+                  f"(Base snapshot unaffected): {e}", file=sys.stderr)
+            _db_recover(store)
 
     # Permit2 (non-USDC ERC-20) settlements per EVM chain, best-effort. Tiny
     # volume today; captured for longitudinal completeness under '<chain>_permit2'.
     for _chain in PERMIT2_CHAINS:
-        index_permit2_best_effort(store, _chain)
+        try:
+            with time_budget(CHAIN_BUDGET_SEC, f"{_chain.name}_permit2"):
+                index_permit2_best_effort(store, _chain)
+        except TimeBudgetExceeded as e:
+            print(f"[snapshot] {_chain.name} permit2 step timed out "
+                  f"(Base snapshot unaffected): {e}", file=sys.stderr)
+            _db_recover(store)
 
     # Dark-matter canary: per-chain attributed-vs-total ratio over a finalized
     # window. Stored daily; loud alert if attribution drops out of band (a new
     # facilitator/pattern our labels miss). Best-effort — never blocks the snapshot.
-    date = utc_date()
+    date = snapshot_date()
     canary = run_coverage_canary(store, date, finalized_heights)
 
     # The index above always runs (keeps the DB current). The daily snapshot is
     # one-per-UTC-day and immutable: a same-day re-run advances the index but
     # cleanly skips re-writing the snapshot rather than crashing or clobbering.
     fingerprint = build_coverage_fingerprint(store, finalized_heights, canary)
-    if (SNAP_DIR / date / "seller_aggregates.csv").exists():
+    # Completion is snapshot_meta.json (written last), NOT the CSV: a partial
+    # CSV from a failed attempt must trigger a clean re-write, not a skip.
+    if (SNAP_DIR / date / "snapshot_meta.json").exists():
         print(f"[snapshot] {date} already captured; index advanced to "
               f"{store.stats(CHAIN)['max_block']}. Skipping duplicate snapshot.")
     else:

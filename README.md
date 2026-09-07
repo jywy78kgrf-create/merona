@@ -22,8 +22,8 @@ x402 flow was **~$332K**. merona measures the difference, and shows its work.
 |---|---|---|
 | **Free check** | `merona.io/check?q=<wallet or url>` | Does an endpoint's advertised payout address match what it actually asks for? On-chain history attached. No key, no signup. |
 | **Mismatch feed** | `merona.io/mismatches.json` | The full payTo-integrity feed. Free bulk JSON. |
-| **MCP server** | `POST api.merona.io/mcp` | Wire merona into your agent. Four tools; free payTo checks, paid wash-aware scores. Listed as `io.merona/settlement-index` in the official MCP registry. |
-| **m.Score API** | `api.merona.io` | Wash-aware seller trust scores (A–F). $0.005/call over x402 — no key, no signup — or an API key. |
+| **MCP server** | `POST api.merona.io/mcp` | Wire merona into your agent. Four tools, all free. Listed as `io.merona/settlement-index` in the official MCP registry. |
+| **m.Score API** | `api.merona.io` | Wash-aware seller trust scores (A–F). Free — no key, no signup, no charges. |
 
 ## How the numbers are made
 

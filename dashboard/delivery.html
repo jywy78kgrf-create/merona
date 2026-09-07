@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>The paid delivery audit — merona</title>
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;800;900&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<style>
+/* merona porcelain design system — see dashboard/DESIGN.md */
+:root{--bg:#f8faf9;--ink:#0d1b18;--muted:#505f58;--line:rgba(13,27,24,.13);--accent:#0f9f7a;--accent2:#34d399;--accent3:#6554e8;--coral:#b8544a;--card:rgba(255,255,255,.84);--mint:#12cf8b;--bad:#d0452f;--grey:#b9c6bf}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;font-family:Inter,ui-sans-serif,system-ui,sans-serif;font-weight:500;color:#46564d;line-height:1.5;text-rendering:optimizeLegibility;-webkit-font-smoothing:antialiased;background:radial-gradient(circle at 72% 8%,rgba(52,211,153,.16),transparent 32%),radial-gradient(circle at 18% 82%,rgba(101,84,232,.10),transparent 30%),var(--bg);overflow-x:hidden}
+a{color:inherit;text-decoration:none}
+code,pre,.mono{font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Consolas,monospace}
+.wrap{width:min(1060px,calc(100% - 40px));margin:0 auto;position:relative;z-index:2}
+/* compact porcelain header */
+.nav{position:sticky;top:0;z-index:20;background:rgba(248,250,249,.9);backdrop-filter:blur(18px);border-bottom:1px solid var(--line)}
+.nav-inner{height:76px;display:flex;align-items:center;justify-content:space-between;gap:16px}
+.brand{display:flex;gap:12px;align-items:center;min-width:0}
+.mark{flex:none;width:44px;height:44px;border-radius:13px;background:#14161c;color:#fff;display:flex;align-items:center;justify-content:center;line-height:1;font-weight:900;font-size:22px;letter-spacing:-.02em;box-shadow:0 10px 26px rgba(13,27,24,.22)}
+.mark i{font-style:normal;color:#5eead4}
+.brand-text{display:flex;flex-direction:column;gap:3px;min-width:0}
+.brand-row{display:flex;align-items:baseline;gap:12px;white-space:nowrap}
+.brand-row b{font-weight:900;font-size:22px;letter-spacing:-.05em;line-height:1;color:var(--ink)}
+.brand-row span{font-family:"JetBrains Mono",ui-monospace,monospace;font-weight:700;font-size:11px;letter-spacing:.34em;text-transform:uppercase;color:var(--coral)}
+.links{display:flex;gap:18px;color:var(--muted);font-size:12.5px;flex-wrap:nowrap}
+.links a{white-space:nowrap;position:relative}
+.links a:after{content:"";position:absolute;left:0;bottom:-5px;width:0;height:2px;border-radius:2px;background:linear-gradient(90deg,var(--accent),var(--accent3));transition:width .22s ease}
+.links a:hover{color:var(--ink)}.links a:hover:after{width:100%}
+.links a.active{color:var(--ink);font-weight:900}.links a.active:after{width:100%}
+/* section head */
+.pagehead{padding:46px 0 6px}
+.eyebrow-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.eyebrow{font-family:"JetBrains Mono",ui-monospace,monospace;font-weight:700;font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:var(--accent)}
+.pagehead h1{font-size:clamp(34px,5vw,54px);line-height:.98;letter-spacing:-.05em;margin:14px 0 14px;color:var(--ink);font-weight:900;text-wrap:balance}
+.caption{color:#4b5b53;font-weight:500;max-width:680px;line-height:1.55;margin:0;font-size:13.5px}
+.caption b{font-weight:600;color:var(--ink)}
+.badge{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:9px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;border-radius:999px;padding:4px 10px;display:inline-block;white-space:nowrap}
+.badge-coral{color:var(--coral);border:1px solid rgba(184,84,74,.4);background:rgba(184,84,74,.07)}
+/* mono as-of chip */
+.asof{display:inline-block;margin-top:14px;font-family:"JetBrains Mono",monospace;font-size:10px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:4px 9px;background:rgba(255,255,255,.6);font-variant-numeric:tabular-nums}
+.asof b{color:var(--ink);font-weight:700}
+.asof a{color:var(--accent3);text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px}
+.asof a:hover{color:var(--accent)}
+h2.section{font-size:clamp(20px,2.6vw,27px);letter-spacing:-.04em;font-weight:900;color:var(--ink);margin:46px 0 14px;scroll-margin-top:96px}
+/* prose */
+.doc{margin-top:4px}
+.doc p{margin:0 0 13px;font-size:13.5px;color:#46564d;font-weight:500;line-height:1.55}
+.doc b{font-weight:600;color:var(--ink)}
+.doc code{font-family:"JetBrains Mono",monospace;font-size:12px;color:#0c7c60;background:rgba(52,211,153,.09);padding:1px 5px;border-radius:5px}
+.doc a{color:var(--accent3);text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px;transition:color .18s ease}
+.doc a:hover{color:var(--accent)}
+.doc ul{margin:0 0 13px;padding-left:22px;font-size:13.5px}
+.doc li{margin:5px 0}
+/* stat tiles — porcelain cards */
+.statgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-top:26px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:16px 18px;backdrop-filter:blur(12px);box-shadow:0 14px 40px rgba(101,84,232,.07);transition:transform .22s ease,box-shadow .22s ease}
+.stat:hover{transform:translateY(-3px);box-shadow:0 22px 52px rgba(101,84,232,.12)}
+.stat .big{font-size:26px;font-weight:900;letter-spacing:-.05em;color:var(--ink);font-variant-numeric:tabular-nums;line-height:1.05}
+.stat .lab{font-family:"JetBrains Mono",monospace;font-size:8.5px;letter-spacing:.09em;text-transform:uppercase;color:var(--muted);margin-top:6px;font-weight:700}
+.stat.warn .big{color:var(--bad)}
+/* tables — white glass rows, hairline borders */
+.tblwrap{overflow-x:auto;margin:0 0 8px;border:1px solid var(--line);border-radius:18px;background:rgba(255,255,255,.8);box-shadow:0 8px 24px rgba(101,84,232,.05)}
+table.dt{border-collapse:collapse;width:100%;font-size:13px;min-width:720px}
+table.dt th,table.dt td{padding:9px 14px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}
+table.dt td{color:#46564d;font-weight:500;font-variant-numeric:tabular-nums;transition:background .2s ease}
+table.dt tr:hover td{background:rgba(255,255,255,.95)}
+table.dt td.wrap{white-space:normal}
+table.dt tr:last-child td{border-bottom:none}
+table.dt th{font-family:"JetBrains Mono",monospace;font-size:9px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);font-weight:700;background:rgba(13,27,24,.03);position:sticky;top:0}
+table.dt td.num{text-align:right;font-variant-numeric:tabular-nums}
+table.dt td.mono{font-family:"JetBrains Mono",monospace;font-size:11.5px}
+table.dt td a{color:var(--accent3);text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px}
+table.dt td a:hover{color:var(--accent)}
+table.dt tr.highlight td{background:rgba(208,69,47,.06)}
+table.dt tr.highlight td:first-child{border-left:3px solid var(--bad)}
+table.dt tr.highlight:hover td{background:rgba(208,69,47,.09)}
+/* outcome pills — mint pass, coral charged-unserved, grey unknown */
+.outcome-tag{font-family:"JetBrains Mono",monospace;font-size:8.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;border-radius:999px;padding:2.5px 8px;white-space:nowrap;display:inline-block}
+.outcome-tag.good{color:var(--accent);background:rgba(52,211,153,.12);border:1px solid rgba(15,159,122,.3)}
+.outcome-tag.bad{color:var(--bad);background:rgba(208,69,47,.08);border:1px solid rgba(208,69,47,.3)}
+.outcome-tag.neutral{color:var(--muted);background:rgba(13,27,24,.05);border:1px solid var(--line)}
+.loading,.unavail{color:var(--muted);font-family:"JetBrains Mono",monospace;font-size:12px;padding:10px 2px}
+.unavail{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:16px 18px;box-shadow:0 14px 40px rgba(101,84,232,.07)}
+.unavail a{color:var(--accent3);text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px}
+/* pre-footer voice strip (disclaimers kept verbatim) */
+.voice{margin-top:56px;font-family:"JetBrains Mono",monospace;font-size:10.5px;color:var(--muted);border-top:1px solid var(--line);padding-top:14px;line-height:1.7}
+.voice a{color:var(--accent3);text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px}
+.voice a:hover{color:var(--accent)}
+/* porcelain footer (verbatim from dashboard/index.html) */
+.footer{position:relative;z-index:2;border-top:1px solid var(--line);color:var(--muted);padding:30px 0 46px;background:rgba(248,250,249,.92);margin-top:26px}
+.footer-inner{display:flex;justify-content:space-between;gap:18px;flex-wrap:wrap;font-size:13px}
+.footlinks{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:11.5px;line-height:2.1;text-align:center;color:var(--muted);margin-bottom:20px}
+.footlinks a{color:var(--accent3);text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px;transition:color .18s ease}
+.footlinks a:hover{color:var(--accent)}
+.footlinks .sep{opacity:.5;margin:0 6px}
+.footlinks .foottag{display:block;margin-bottom:6px;color:#3c4a45}
+@media(max-width:980px){.links{display:none}.nav-inner{height:66px}.mark{width:40px;height:40px;font-size:20px}.brand-row b{font-size:20px}.brand-row span{letter-spacing:.2em}}
+@media(max-width:620px){.brand-row span{display:none}.wrap{width:min(100% - 26px,1060px)}}
+</style>
+</head>
+<body>
+
+<header class="nav"><div class="wrap nav-inner">
+  <a class="brand" href="/">
+    <span class="mark">m<i>.</i></span>
+    <span class="brand-text">
+      <span class="brand-row"><b>merona</b><span>x402 settlement index</span></span>
+    </span>
+  </a>
+  <nav class="links"><a href="/">Home</a><a href="/dashboard">Dashboard</a><a href="/findings">Findings</a><a class="active" href="/delivery">Delivery audit</a><a href="/mismatches">Mismatches</a><a href="/real-seller-index">Real Seller Index</a><a href="https://api.merona.io" rel="noopener">API</a></nav>
+</div></header>
+
+<main>
+<div class="wrap">
+<div class="pagehead">
+  <div class="eyebrow-row"><span class="eyebrow">paid delivery audit</span><span class="badge badge-coral">REAL USDC &#183; REAL ENDPOINTS</span></div>
+  <h1>The paid delivery audit</h1>
+  <p class="caption">What actually settles, and what actually serves &#8212; merona pays x402 catalog sellers out of its own wallet, one attempt per seller, and publishes the mechanical outcome of every attempt.</p>
+  <div class="asof" id="asofLine">Machine-readable: <a href="/delivery.json">/delivery.json</a></div>
+</div>
+
+<div class="doc" style="margin-top:22px">
+  <p>merona pays x402 catalog <b>sellers</b> their listed price with a real
+  wallet (<code>merona.base.eth</code>) and classifies, mechanically, what
+  happens next. Scope: <b>one paid attempt per distinct seller wallet</b> in
+  the catalog census &#8212; each seller's cheapest concrete Base-USDC
+  endpoint &#8212; not every listed endpoint. A seller audit, priced per
+  seller, never a claim to have paid the whole catalog. A 402 challenge only proves a paywall exists &#8212; every census
+  probe in this index's catalog stops there. Only a completed payment proves
+  delivery. <b>Settled &#8800; delivered.</b> This page is the record of
+  every real purchase merona has made to find out the difference, and what
+  it cost.</p>
+</div>
+
+<div class="statgrid" id="statGrid">
+  <div class="stat"><div class="loading">Loading&#8230;</div></div>
+</div>
+
+<h2 class="section" id="funnel">The funnel</h2>
+<div id="funnelBox"><div class="loading">Loading&#8230;</div></div>
+
+<h2 class="section" id="runs">Runs, by day</h2>
+<div id="runsBox"><div class="loading">Loading&#8230;</div></div>
+
+<h2 class="section" id="receipts">Receipts</h2>
+<div class="doc"><p id="receiptsNote" style="color:var(--muted)"></p></div>
+<div id="receiptsBox"><div class="loading">Loading&#8230;</div></div>
+
+<h2 class="section" id="method">Method</h2>
+<div class="doc">
+  <p><b>The probe.</b> Targets are built one per distinct seller payTo: that
+  seller's cheapest concrete Base-USDC endpoint from the census. For each
+  target, merona's probe wallet sends a plain GET (or POST, when the offer
+  requires it). An endpoint that does
+  not answer 402 is out of scope for this audit entirely &#8212; it was
+  never paid, so it was never an "attempt" (see the funnel's definitions
+  below). When a 402 does come back, the probe parses the machine-readable
+  offer (a v1 JSON body or a v2 <code>PAYMENT-REQUIRED</code> header),
+  selects the one Base-USDC accept it is willing to pay, and signs an
+  EIP-3009 <code>transferWithAuthorization</code> &#8212; a gasless
+  authorization the facilitator submits on-chain, so the payer wallet never
+  needs ETH. The retried request carries that signed authorization; the
+  facilitator settles it and returns its own settle payload (the
+  <code>PAYMENT-RESPONSE</code> header) alongside whatever the endpoint
+  itself served.</p>
+  <p><b>The accusation gate.</b> The most serious finding this audit can
+  publish about a named seller is "charged, unserved" &#8212; money moved,
+  nothing came back. That finding (the ledger's <code>settled_no_content</code>
+  outcome) is produced <b>only</b> when the facilitator's own settle response
+  confirms <code>success: true</code>, never merely from the presence of a
+  transaction hash. A hash with <code>success: false</code> is
+  <code>settle_failed</code> &#8212; the facilitator itself says the charge
+  never happened, and it is never treated as a charged-unserved finding. A
+  hash with no <code>success</code> field at all (older facilitators) is
+  <code>settled_unconfirmed</code> &#8212; ambiguous, and deliberately never
+  turned into a public accusation from a signal that doesn't support it. A
+  settle followed by a non-2xx with an error body is
+  <code>settled_request_rejected</code> &#8212; the endpoint rejected the
+  request (often incomplete or gated) rather than serving it: money moved, but
+  a reason came back, so it is <b>not</b> charged-unserved and is kept separate
+  from <code>settled_no_content</code>, where nothing came back at all.
+  And since 2026-09-02, <code>delivered</code> itself is chain-confirmed:
+  merona holds the nonce it signed, and USDC emits
+  <code>AuthorizationUsed</code> when that nonce is consumed &#8212; a seller
+  answering 200 without taking the payment is <code>served_unsettled</code>,
+  never delivery-verified. See the funnel table's per-outcome definitions
+  below, taken directly from the classifier.</p>
+  <p><b>Repay window.</b> A seller with any receipt in the last <span
+  id="repayDays">30</span> days is skipped on the next sweep &#8212; this
+  audit re-probes an endpoint at most once per window, not on every run, so
+  a seller is never re-charged just because a sweep happened to execute
+  again.</p>
+  <p><b>Spend caps.</b> Every purchase is capped per-transaction and the
+  whole probe is capped per calendar month, enforced before anything is
+  signed &#8212; a purchase that would exceed either cap is refused, not
+  logged as an attempt. <code>spent_usd</code> in this audit's numbers is the
+  literal sum of what moved (or plausibly moved), never a projection.</p>
+  <p><b>Scope: Base only, today.</b> merona's paid probe currently signs
+  plain EIP-3009 USDC transfers on Base &#8212; there is no signing path yet
+  for any other chain this index tracks. Every receipt on this page is a
+  Base settlement. That is a coverage statement about merona's own probe,
+  not a signal about sellers on other chains: absence of a receipt for a
+  Polygon or Solana seller means merona has not paid there yet, not that the
+  seller failed anything (<code>probe_coverage</code>, exposed the same way
+  on the per-seller API).</p>
+</div>
+
+<h2 class="section" id="verify">Verify</h2>
+<div class="doc">
+  <p>Every settlement transaction on this page is independently checkable
+  on-chain &#8212; the tx links go straight to a public block explorer, not
+  to anything merona controls. <code>delivered_sha256</code> is the SHA-256
+  of the exact bytes the probe received on that request; a seller can
+  recompute the hash of what they serve today and compare it directly
+  against what merona recorded, with no dependence on merona's word for
+  it.</p>
+  <p><b>Corrections.</b> If a receipt on this page is wrong, or an endpoint
+  has since fixed what this audit found, contact
+  <a href="mailto:hello@merona.io">hello@merona.io</a>. Corrections are
+  published on the <a href="/findings">findings page</a>, the same as
+  everything else on this site &#8212; never silently edited out.</p>
+</div>
+
+<div class="voice">
+  <a href="https://github.com/jywy78kgrf-create/merona">GitHub &#8212; merona</a> &#183;
+  <a href="https://github.com/jywy78kgrf-create/merona-anchors">GitHub &#8212; merona-anchors</a><br>
+  Recorded facts, not accusations &#183; signals, not guarantees &#183; not financial advice.
+</div>
+</div>
+</main>
+
+<footer class="footer"><div class="wrap">
+  <div class="footlinks">
+    <span class="foottag">Scoped, not superset — the raw EIP-3009 firehose overstates dollars ~100×.</span>
+    <a href="https://github.com/jywy78kgrf-create/merona" rel="noopener">Methodology</a><span class="sep">·</span><a href="https://base.easscan.org/address/0x644678AD37833C0d52f0170f1F73A5e62Bc3e6d5" rel="noopener">On-chain anchors</a><span class="sep">·</span><a href="/findings" rel="noopener">Findings</a><span class="sep">·</span><a href="/delivery" rel="noopener">Paid delivery audit</a><span class="sep">·</span><a href="/mismatches.json" rel="noopener">payTo mismatch feed — free</a><span class="sep">·</span><a href="https://smithery.ai/servers/michaelfitz/merona" rel="noopener">MCP on Smithery</a><span class="sep">·</span><a href="/editorial" rel="noopener">Editorial</a><span class="sep">·</span><a href="/privacy" rel="noopener">Privacy</a><span class="sep">·</span><a href="/terms">Terms</a><span class="sep">·</span><a href="mailto:hello@merona.io">Contact</a>
+    <br>On an unattributed chain? <a href="https://github.com/jywy78kgrf-create/merona/blob/main/registrar/SELF-DECLARATION.md" rel="noopener">Declare your relayer key</a> — free · signature-verified · retroactive
+  </div>
+  <div class="footer-assent" style="width:min(1220px,calc(100% - 40px));margin:0 auto 12px;font-size:12.5px;color:var(--muted);line-height:1.55">By using this site, its API, or its MCP server, you agree to the <a href="/terms" style="color:var(--accent);text-decoration:underline">Terms of Service</a> and <a href="/privacy" style="color:var(--accent);text-decoration:underline">Privacy&nbsp;Policy</a>.</div>
+  <div class="footer-inner"><span>merona · x402 settlement index</span><span class="mono">measured, not claimed · verify before acting · <span id="ftAsof">as of snapshot #44, 2026-08-19</span></span></div>
+</div></footer>
+
+<script>
+(function(){
+  var $=function(id){return document.getElementById(id)};
+  var esc=function(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];
+  })};
+  var comma=function(n){ return (typeof n==='number'?Math.round(n):n).toLocaleString('en-US'); };
+  var usd=function(n){ n=Number(n)||0; return '$'+n.toFixed(n<1?4:2); };
+  var pct=function(n,d){ return d?((100*n/d).toFixed(1)+'%'):'&#8212;'; };
+  var fmtTs=function(s){
+    if(!s) return '&#8212;';
+    try{ var d=new Date(s);
+      if(isNaN(d.getTime())) return esc(s);
+      return d.toLocaleString('en-US',{year:'numeric',month:'short',day:'2-digit',
+        hour:'2-digit',minute:'2-digit',timeZone:'UTC'})+' UTC';
+    }catch(e){ return esc(s); }
+  };
+  var fmtDay=function(s){
+    try{ var d=new Date(s+'T00:00:00Z');
+      if(isNaN(d.getTime())) return esc(s);
+      return d.toLocaleDateString('en-US',{day:'2-digit',month:'short',year:'numeric',timeZone:'UTC'});
+    }catch(e){ return esc(s); }
+  };
+  var truncHash=function(h,n){
+    n=n||10;
+    if(!h) return '&#8212;';
+    return h.length<=n+8?esc(h):'<span title="'+esc(h)+'">'+esc(h.slice(0,n))+'&#8230;'+esc(h.slice(-6))+'</span>';
+  };
+  var BASE_NETS={'base':1,'eip155:8453':1};
+
+  function outcomeTag(o){
+    var cls='neutral';
+    if(o==='delivered') cls='good';
+    else if(o==='settled_no_content') cls='bad';
+    else if(o==='settle_failed'||o==='settled_request_rejected') cls='neutral';
+    return '<span class="outcome-tag '+cls+'">'+esc(o)+'</span>';
+  }
+
+  function renderStats(d){
+    var f=d.funnel||{};
+    var rate=pct(f.delivered||0, f.attempts||0);
+    var tiles=[
+      {big:comma(f.attempts||0), lab:'paid-stage attempts'},
+      {big:rate, lab:'delivered rate'},
+      {big:comma(f.charged_unserved||0), lab:'charged, unserved', warn:!!f.charged_unserved},
+      {big:usd(f.spent_usd||0), lab:'total spent'}
+    ];
+    $('statGrid').innerHTML=tiles.map(function(t){
+      return '<div class="stat'+(t.warn?' warn':'')+'"><div class="big">'+t.big+'</div>'
+        +'<div class="lab">'+esc(t.lab)+'</div></div>';
+    }).join('');
+  }
+
+  function renderFunnel(d){
+    var f=d.funnel||{}, tax=d.taxonomy||{}, by=f.by_outcome||{};
+    var outcomes=Object.keys(by).sort(function(a,b){ return by[b]-by[a]; });
+    if(!outcomes.length){
+      $('funnelBox').innerHTML='<div class="unavail">No paid attempts recorded yet.</div>';
+      return;
+    }
+    var rows=outcomes.map(function(o){
+      var hl=(o==='settled_no_content')?' class="highlight"':'';
+      return '<tr'+hl+'><td>'+outcomeTag(o)+'</td><td class="num">'+comma(by[o])+'</td>'
+        +'<td class="wrap">'+esc(tax[o]||'')+'</td></tr>';
+    }).join('');
+    $('funnelBox').innerHTML='<div class="tblwrap"><table class="dt"><thead><tr>'
+      +'<th>Outcome</th><th style="text-align:right">Count</th><th>Definition</th>'
+      +'</tr></thead><tbody>'+rows+'</tbody></table></div>'
+      +'<div class="doc" style="margin-top:10px"><p style="color:var(--muted);font-size:12.5px">'
+      +comma(f.total_settled||0)+' of '+comma(f.attempts||0)+' attempts settled on-chain in some '
+      +'form (delivered, delivered-but-error-shaped, charged-unserved, or unconfirmed); '+comma(f.delivered||0)
+      +' actually delivered content. <code>settle_failed</code> and <code>rejected</code> rows '
+      +'never moved money. The highlighted row is the accusation-gated finding &#8212; see Method '
+      +'below for exactly when it is (and is not) produced.</p></div>';
+  }
+
+  function renderRuns(d){
+    var runs=d.by_run||{};
+    var days=Object.keys(runs).sort().reverse();
+    if(!days.length){
+      $('runsBox').innerHTML='<div class="unavail">No runs recorded yet.</div>';
+      return;
+    }
+    var rows=days.map(function(day){
+      var r=runs[day];
+      var rate=pct(r.delivered||0, r.attempts||0);
+      return '<tr><td>'+esc(fmtDay(day))+'</td><td class="num">'+comma(r.attempts||0)+'</td>'
+        +'<td class="num">'+comma(r.delivered||0)+'</td><td class="num">'+rate+'</td>'
+        +'<td class="num">'+usd(r.spent_usd||0)+'</td></tr>';
+    }).join('');
+    $('runsBox').innerHTML='<div class="tblwrap"><table class="dt"><thead><tr>'
+      +'<th>Date (UTC)</th><th style="text-align:right">Attempts</th>'
+      +'<th style="text-align:right">Delivered</th><th style="text-align:right">Delivered %</th>'
+      +'<th style="text-align:right">Spent</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
+  }
+
+  function txLink(r){
+    var tx=r.settlement_tx;
+    if(!tx) return '&#8212;';
+    var onBase=BASE_NETS[String(r.network||'').toLowerCase()]
+      ||BASE_NETS[String(r.settlement_network||'').toLowerCase()];
+    var short=tx.length>18?tx.slice(0,10)+'&#8230;'+tx.slice(-6):tx;
+    if(onBase){
+      return '<a href="https://basescan.org/tx/'+encodeURIComponent(tx)+'" target="_blank" '
+        +'rel="noopener" title="'+esc(tx)+'">'+esc(short)+'</a>';
+    }
+    return '<span title="'+esc(tx)+'">'+esc(short)+'</span>';
+  }
+
+  function renderReceipts(d){
+    var rows=d.receipts||[];
+    $('receiptsNote').textContent=rows.length
+      ? comma(rows.length)+' receipts, newest first. Every row is one real paid attempt.'
+      : '';
+    if(!rows.length){
+      $('receiptsBox').innerHTML='<div class="unavail">No receipts recorded yet.</div>';
+      return;
+    }
+    var body=rows.map(function(r){
+      return '<tr><td class="mono">'+fmtTs(r.ts)+'</td>'
+        +'<td class="mono wrap">'+esc(r.origin||'')+esc(r.path||'')+'</td>'
+        +'<td>'+outcomeTag(r.outcome||'')+'</td>'
+        +'<td class="num">'+usd(r.amount_usd)+'</td>'
+        +'<td class="mono">'+txLink(r)+'</td>'
+        +'<td class="mono">'+truncHash(r.delivered_sha256)+'</td>'
+        +'</tr>';
+    }).join('');
+    $('receiptsBox').innerHTML='<div class="tblwrap"><table class="dt"><thead><tr>'
+      +'<th>Time (UTC)</th><th>Endpoint</th><th>Outcome</th><th style="text-align:right">Amount</th>'
+      +'<th>Settlement tx</th><th>Delivered sha256</th></tr></thead><tbody>'+body+'</tbody></table></div>';
+  }
+
+  function renderMethodDynamic(d){
+    var run0=Object.keys(d.by_run||{})[0];
+    var sweep=run0&&d.by_run[run0].sweep;
+    if(sweep&&sweep.repay_window_days!=null){ $('repayDays').textContent=sweep.repay_window_days; }
+  }
+
+  function render(d){
+    renderStats(d);
+    renderFunnel(d);
+    renderRuns(d);
+    renderReceipts(d);
+    renderMethodDynamic(d);
+    var gen=d.generated_at;
+    $('asofLine').innerHTML='Generated <b>'+esc(fmtTs(gen))+'</b> &#183; Machine-readable: '
+      +'<a href="/delivery.json">/delivery.json</a>';
+  }
+
+  function showUnavailable(){
+    var msg='<div class="unavail">No audit published yet &#8212; the paid delivery sweep has '
+      +'not run, or its export has not been generated on this box. Machine-readable feed: '
+      +'<a href="/delivery.json">/delivery.json</a>.</div>';
+    $('statGrid').innerHTML='';
+    $('funnelBox').innerHTML=msg;
+    $('runsBox').innerHTML=msg;
+    $('receiptsBox').innerHTML=msg;
+  }
+
+  fetch('/delivery.json',{cache:'no-store'}).then(function(r){
+    if(!r.ok) throw new Error('not ok: '+r.status);
+    return r.json();
+  }).then(render).catch(function(e){
+    console.error('[merona] delivery audit feed failed:', e);
+    showUnavailable();
+  });
+})();
+</script>
+<script>
+/* nav: drop the links (and right-side chips) to the merona / x402-index baseline — measured, not guessed */
+(function(){
+function alignNav(){
+  var wb=document.querySelector('.brand-row b'),links=document.querySelector('.links');
+  if(!wb||!links)return;
+  var la=links.querySelector('a'),extra=document.querySelector('.statusrow');
+  if(!la)return;
+  links.style.transform='none';if(extra)extra.style.transform='none';
+  if(getComputedStyle(links).display==='none')return;
+  var d=(wb.getBoundingClientRect().bottom-1)-(la.getBoundingClientRect().bottom-1.5);
+  var dd=Math.max(-18,Math.min(18,d));
+  links.style.transform='translateY('+dd+'px)';if(extra)extra.style.transform='translateY('+dd+'px)';
+}
+alignNav();addEventListener('resize',alignNav);
+if(document.fonts&&document.fonts.ready)document.fonts.ready.then(alignNav);
+})();
+</script>
+</body>
+</html>

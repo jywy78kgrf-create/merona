@@ -29,9 +29,10 @@ from pathlib import Path
 
 from chain import ChainClient
 from decode import (AUTHORIZATION_USED_TOPIC, TRANSFER_TOPIC,
-                    decode_transfer, topic_to_address)
+                    authorization_nonce, decode_transfer, topic_to_address)
 from evm_chains import BASE, CHAINS, start_meta_key
 from storage import Store, open_store
+import poison
 
 ROOT = Path(__file__).resolve().parent.parent
 # One SQLite DB holds every chain's settlements (distinguished by the `chain`
@@ -72,16 +73,36 @@ def finalized_end(client: ChainClient, chain, head: int) -> tuple[int, str]:
     return head - chain.confirmations, "confirmations"
 
 
+def _bind_nonce(rec: dict, authorizers: dict) -> None:
+    """Bind the EIP-3009 nonce to a settlement row IFF the payer has exactly
+    one authorization nonce in this tx (unambiguous). Otherwise leave None —
+    a wrong nonce is worse than a missing one for a double-settle join."""
+    nonces = authorizers.get(rec["payer"]) or []
+    if len(nonces) == 1:
+        rec["nonce"] = nonces[0]
+
+
 def index_subrange(client: ChainClient, store: Store, lo: int, hi: int,
                    chain=BASE, ts_cache: dict | None = None) -> int:
     """Index [lo, hi] inclusive for `chain`. Returns settlements written."""
-    # 1. EIP-3009 authorizations in range -> {tx_hash: {authorizer,...}}
-    auth_by_tx: dict[str, set[str]] = {}
+    # 1. EIP-3009 authorizations in range -> {tx_hash: {authorizer: [nonce,...]}}
+    #    Keeping the nonce list per authorizer lets us bind a settlement to the
+    #    exact authorization that produced it — the join key between "money
+    #    moved" and every delivery-receipt/retry-safety standard — but ONLY
+    #    when it is unambiguous (one nonce for that authorizer in the tx). A
+    #    batched tx where one payer authorizes twice can't be disambiguated
+    #    from logs alone, so those rows keep nonce=None rather than guess.
+    auth_by_tx: dict[str, dict[str, list[str]]] = {}
     for lg in client.get_logs_chunked(address=chain.usdc,
                                        topics=[AUTHORIZATION_USED_TOPIC],
                                        from_block=lo, to_block=hi):
         tx = lg["transactionHash"].lower()
-        auth_by_tx.setdefault(tx, set()).add(topic_to_address(lg["topics"][1]))
+        authr = topic_to_address(lg["topics"][1])
+        d = auth_by_tx.setdefault(tx, {})
+        try:
+            d.setdefault(authr, []).append(authorization_nonce(lg))
+        except ValueError:
+            d.setdefault(authr, [])      # authorizer known, nonce unreadable
     if not auth_by_tx:
         return store.commit_range(chain.name, lo, hi, [], utcnow())
 
@@ -94,8 +115,10 @@ def index_subrange(client: ChainClient, store: Store, lo: int, hi: int,
         # the chain's block count is huge (Arbitrum). Receipt logs have the same
         # shape as getLogs logs (sans blockTimestamp — enrichment below fills it).
         for tx, authorizers in auth_by_tx.items():
-            rcpt = client.get_transaction_receipt(tx)
-            if not rcpt:
+            # H6 (2026-09-02 red-team): never commit a range as complete with
+            # a known tx's rows silently missing — see indexer/poison.py.
+            rcpt = poison.receipt_or_skip(client, store, chain.name, tx)
+            if rcpt is None:
                 continue
             for lg in rcpt.get("logs", []):
                 topics = lg.get("topics") or []
@@ -105,6 +128,7 @@ def index_subrange(client: ChainClient, store: Store, lo: int, hi: int,
                     continue
                 rec = decode_transfer(lg, chain.name)
                 if rec["payer"] in authorizers:
+                    _bind_nonce(rec, authorizers)
                     rows.append(rec)
     else:
         # Scan all USDC Transfers in range, keep those authorized by their payer
@@ -118,6 +142,7 @@ def index_subrange(client: ChainClient, store: Store, lo: int, hi: int,
                 continue
             rec = decode_transfer(lg, chain.name)
             if rec["payer"] in authorizers:
+                _bind_nonce(rec, authorizers)
                 rows.append(rec)
 
     # Timestamp enrichment. Many RPCs (e.g. Avalanche) omit blockTimestamp on

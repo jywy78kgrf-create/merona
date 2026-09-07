@@ -135,7 +135,7 @@ def test_compute_seller_scores_applies_v4(tmp_path, monkeypatch):
         "FROM seller_scores").fetchall()}
     g_tiny, comp_tiny = rows[tiny][1], json.loads(rows[tiny][3])
     g_mid = rows[mid][1]
-    assert rows[tiny][4] == 4 and rows[mid][4] == 4
+    assert rows[tiny][4] == scores.SCORE_VERSION and rows[mid][4] == scores.SCORE_VERSION
     assert g_tiny is None                              # the whole point of v4
     assert rows[tiny][2] is not None                   # score still recorded
     assert comp_tiny["letter"] == "unrated_below_letter_gate"
